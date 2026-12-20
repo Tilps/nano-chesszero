@@ -2,9 +2,12 @@
 
 **How strong of a chess engine can you train from complete scratch in 1 hour on a single consumer GPU?**
 
+> [!NOTE]
+> **AI Agentic Development:** This project is the result of AI agentic development — its code, experiments, and documentation were not written by human hands.
+
 `nano-chesszero` is a self-contained, high-speed tabula rasa reinforcement learning codebase — a *"NanoGPT for ChessZero RL"* — designed to maximize real chess Elo under a strict **1-hour wall-clock budget (`<= 3,600s`)** on a single workstation (**1× NVIDIA RTX 5090 + 16-core Ryzen 9 9950X3D**).
 
-Starting from random weights with **zero external training data, zero engine labels, zero pre-trained networks, and zero handcrafted evaluation**, `nano-chesszero` trains a `3.98M`-parameter hybrid Conv+Attention neural network (`hybrid_6c2a_128 -> hybrid_6c2a_160`) across **349,073 self-play games and 951.9M neural network evaluations in 59m 45s**, reaching **`~3494` CCRL 40/15 (`~3557` CCRL Blitz)** and playing dead-even against **full-strength Stockfish 11 (1 core)** at `8+0.08` blitz!
+Starting from random weights with **zero external training data, zero engine labels, zero pre-trained networks, and zero handcrafted evaluation**, `nano-chesszero` trains a `3.98M`-parameter hybrid Conv+Attention neural network (`hybrid_6c2a_128 -> hybrid_6c2a_160`) across **349,073 self-play games and 951.9M neural network evaluations in 59m 45s**. In local ladder testing (**`nano-chesszero` on an RTX 5090 GPU vs. historic Stockfish on 1 Ryzen 9 9950X3D core** at `8+0.08` blitz), the resulting engine plays roughly even with **full-strength Stockfish 11 (1 core)** (roughly anchored near `~3494` CCRL 40/15 / `~3557` CCRL Blitz). *(Note: This RTX 5090 vs. 1-core CPU matchup is not expected to be a representative or equal-hardware comparison, and it is **not calibrated to CCRL standards** — neither the CPU core nor the GPU (nor the time control) is calibrated to CCRL's testing protocol. Historic 1-core Stockfish releases are used purely as a local reference ladder.)*
 
 ---
 
@@ -31,7 +34,7 @@ Every official 1-hour attempt adheres to strict purity rules:
 
 ### Full-Strength 1-Core Historic Stockfish Ladder (`8+0.08`, `-concurrency 1`, `Threads=1`, `Hash=64`)
 
-All historic Stockfish opponents were compiled directly from official `official-stockfish/Stockfish` release tags (`64-bit BMI2/AVX2`) and run at **full strength on 1 Ryzen 9 9950X3D core** (`Hash=64`, zero `UCI_LimitStrength` handicapping):
+All historic Stockfish opponents were compiled directly from official `official-stockfish/Stockfish` release tags (`64-bit BMI2/AVX2`) and run at **full strength on 1 Ryzen 9 9950X3D core** (`Hash=64`, zero `UCI_LimitStrength` handicapping), while `nano-chesszero` runs on the **RTX 5090 GPU**. This RTX 5090 vs. 1-core pairing is neither a representative hardware matchup nor calibrated to CCRL standards (neither the CPU core nor the GPU matches CCRL's reference hardware or time-control calibration)—the CCRL columns below are only rough reference anchors for a local progress ladder:
 
 | Opponent (1 Core, Full Strength) | CCRL 40/15 (1CPU) | CCRL Blitz (1CPU) | Games | Score (W-L-D) | Win % | Elo Δ | Implied CCRL 40/15 | Ptnml (0-2) | Forfeits |
 |---|---:|---:|---:|---|---:|---:|---:|---|---:|
