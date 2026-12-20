@@ -152,6 +152,9 @@ def load_lib() -> ctypes.CDLL:
     lib.sp_pop_samples.restype = ctypes.c_int
     lib.sp_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(SelfPlayStats)]
     lib.sp_clear_cache.argtypes = [ctypes.c_void_p]
+    lib.sp_set_reeval.argtypes = [
+        ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float
+    ]
     return lib
 
 
@@ -558,6 +561,7 @@ def compute_loss(
     use_aux: bool = True,
     surprise_alpha: float = 0.0,
     wdl_weight: float = 1.5,
+    pol_weight: float = 1.0,
 ):
     # 1. Policy soft cross-entropy
     log_p = F.log_softmax(out["pol"].float(), dim=-1)
@@ -585,7 +589,7 @@ def compute_loss(
     # 3. MLH Huber loss
     loss_mlh = F.smooth_l1_loss(out["mlh"].float(), mlh_target, beta=0.1)
 
-    total = loss_pol + wdl_weight * loss_wdl + 0.20 * loss_mlh
+    total = pol_weight * loss_pol + wdl_weight * loss_wdl + 0.20 * loss_mlh
     loss_qaux = torch.zeros((), device=total.device)
     loss_fut = torch.zeros((), device=total.device)
     loss_cq = torch.zeros((), device=total.device)
@@ -648,6 +652,7 @@ def main():
     ap.add_argument("--grow-frac", type=str, default="0.33", help="Comma-separated wall-time fractions to trigger each --grow-arch stage")
     ap.add_argument("--grow-lr-scale", type=float, default=0.90, help="LR multiplier applied per growth stage")
     ap.add_argument("--grow-init-std", type=float, default=0.02, help="Init std for newly added Net2WiderNet channels")
+    ap.add_argument("--grad-clip", type=float, default=2.0, help="Max global grad norm")
     ap.add_argument("--cd-start", type=float, default=0.0, help="Cosine LR cooldown start fraction (0=auto: 0.78 for v6 else 0.75)")
     ap.add_argument("--mode", type=int, default=1, help="0=PUCT+PCR, 1=Gumbel")
     ap.add_argument("--num-games", type=int, default=1536, help="Total concurrent games across 2 ping-pong banks")
@@ -662,7 +667,16 @@ def main():
     ap.add_argument("--sp-resign-thresh", type=float, default=0.95, help="Resign |Q| threshold when enabled")
     ap.add_argument("--sp-resign-disable-p", type=float, default=0.20, help="Fraction of games with resign disabled for calibration")
     ap.add_argument("--q-blend", type=float, default=0.38)
+    ap.add_argument("--pol-weight", type=float, default=1.0, help="Policy loss multiplier")
     ap.add_argument("--wdl-weight", type=float, default=1.5)
+    ap.add_argument("--fork-p", type=float, default=0.0, help="Prob of starting a new game forked from a recent sharp self-play position")
+    ap.add_argument("--alt-fork-p", type=float, default=0.0, help="Fraction of forked games using counterfactual 2nd-best move positions")
+    ap.add_argument("--fork-start", type=float, default=0.10, help="Wall-time frac to activate --fork-p")
+    ap.add_argument("--fork-end", type=float, default=1.0, help="Wall-time frac to anneal --fork-p back to 0 (e.g. 0.72 for on-policy cooldown)")
+    ap.add_argument("--reeval-frac", type=float, default=0.0, help="Fraction of slots doing pure deep root re-evaluation (no rollout)")
+    ap.add_argument("--reeval-start", type=float, default=0.20, help="Wall-time frac to activate --reeval-frac")
+    ap.add_argument("--reeval-sims", type=int, default=96, help="Gumbel playouts per deep root re-evaluation")
+    ap.add_argument("--reeval-q-blend", type=float, default=0.55, help="Blend weight of fresh deep root SoftTarget Q vs original game z")
     ap.add_argument("--td-lambda", type=float, default=0.90, help="TD(lambda) decay (1.0=pure MC)")
     ap.add_argument("--surprise-weight", type=float, default=0.0, help="KataGo policy surprise weight alpha")
     ap.add_argument("--batch-size", type=int, default=1024)
@@ -924,6 +938,18 @@ def main():
                 for e in engs:
                     lib.sp_set_curriculum(e, *cur_stage)
 
+            eff_fork = args.fork_p if (args.fork_p > 0.0 and args.fork_start <= frac < args.fork_end) else 0.0
+            eff_reeval = args.reeval_frac if (args.reeval_frac > 0.0 and frac >= args.reeval_start) else 0.0
+            if (eff_fork, eff_reeval) != getattr(args, "_last_re", (0.0, 0.0)):
+                args._last_re = (eff_fork, eff_reeval)
+                for e in engs:
+                    lib.sp_set_reeval(e, eff_fork, eff_reeval, args.reeval_sims, args.reeval_q_blend, args.alt_fork_p)
+                print(
+                    f"[REEVAL] t={elapsed:.1f}s fork_p={eff_fork:.2f} (alt={args.alt_fork_p:.2f}) "
+                    f"reeval_frac={eff_reeval:.2f} (sims={args.reeval_sims}, qb={args.reeval_q_blend:.2f})",
+                    flush=True,
+                )
+
             # ---- Exact Function-Preserving Net2WiderNet Mid-Run Width Growth ----
             if next_grow_idx < len(grow_stages) and frac >= grow_stages[next_grow_idx][0]:
                 tg0 = time.perf_counter()
@@ -1031,8 +1057,8 @@ def main():
                     else:
                         cd = min(1.0, (frac - cd_start) / (1.0 - cd_start))
                         lr_s = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * cd))
-                    if grad_steps - grow_step_start < 150:
-                        g_warm = 0.15 + 0.85 * ((grad_steps - grow_step_start + 1) / 150.0)
+                    if grad_steps - grow_step_start < 250:
+                        g_warm = 0.15 + 0.85 * ((grad_steps - grow_step_start + 1) / 250.0)
                         lr_s *= g_warm
                     set_lr(lr_s)
 
@@ -1053,9 +1079,10 @@ def main():
                         use_aux=(not args.no_aux),
                         surprise_alpha=args.surprise_weight,
                         wdl_weight=args.wdl_weight,
+                        pol_weight=args.pol_weight,
                     )
                     loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
                     opt.step()
 
                     grad_steps += 1

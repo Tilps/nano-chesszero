@@ -182,7 +182,30 @@ struct PlyRecord {
   uint16_t played_move_data;
 };
 
+struct SavedPos {
+  Board board;
+  Board prev_board;
+  bool has_prev = false;
+  float z_wdl[3]{};
+  float st_wdl[3]{};
+  float mlh = 0.5f;
+  uint8_t future_board[64]{};
+  uint16_t opp_move_flat = 0;
+  uint8_t has_opp_move = 0;
+  uint8_t piece_bucket = 1;
+};
+
+struct AltForkPos {
+  Board board;
+  Board prev_board;
+};
+
 struct GameSlot {
+  // Re-evaluation / buffer-fork state
+  bool want_reeval = false;
+  bool in_reeval = false;
+  SavedPos reeval_src{};
+
   Board root_board;
   Board prev_board;
   bool has_prev = false;
@@ -323,6 +346,22 @@ struct Engine {
   size_t sq_head = 0, sq_tail = 0, sq_count = 0;
   std::vector<std::vector<TrainSample>> thread_samples;
 
+  // Sharp position ring pools for Buffer-Forked Self-Play & Selective Deep Root Re-Evaluation
+  static constexpr size_t SAVED_CAP = 65536;
+  static constexpr size_t ALT_CAP = 32768;
+  std::vector<SavedPos> saved_pool;
+  size_t saved_write = 0, saved_size = 0;
+  std::vector<AltForkPos> alt_pool;
+  size_t alt_write = 0, alt_size = 0;
+  std::vector<std::vector<SavedPos>> thread_saved;
+  std::vector<std::vector<AltForkPos>> thread_alt;
+
+  float fork_p = 0.0f;
+  float alt_fork_p = 0.0f;
+  float reeval_frac = 0.0f;
+  int   reeval_sims = 96;
+  float reeval_q_blend = 0.55f;
+
   // Per-bank lock-free Zobrist NNCache (read in step_select, written sequentially in step_backprop!)
   static constexpr size_t SP_CACHE_BITS = 18; // 262,144 entries (~70 MB)
   static constexpr size_t SP_CACHE_SIZE = 1ULL << SP_CACHE_BITS;
@@ -346,7 +385,11 @@ struct Engine {
     int nt = std::max(1, cfg.num_threads);
     omp_set_num_threads(nt);
     thread_samples.resize(nt);
+    thread_saved.resize(nt);
+    thread_alt.resize(nt);
     sample_queue.resize(sample_cap);
+    saved_pool.resize(SAVED_CAP);
+    alt_pool.resize(ALT_CAP);
     nn_cache.resize(SP_CACHE_SIZE);
     for (int i = 0; i < num_games; ++i) {
       games[i].rng.seed(cfg.seed ^ (uint64_t(i + 1) * 0x9E3779B97F4A7C15ULL));
@@ -383,7 +426,66 @@ struct Engine {
     }
   }
 
+  void set_reeval(float fp, float rf, int rsims, float rqb, float afp) {
+    fork_p = std::clamp(fp, 0.0f, 0.90f);
+    reeval_frac = std::clamp(rf, 0.0f, 1.0f);
+    reeval_sims = std::max(8, rsims);
+    reeval_q_blend = std::clamp(rqb, 0.0f, 1.0f);
+    alt_fork_p = std::clamp(afp, 0.0f, 1.0f);
+    int G = (int)games.size();
+    int n_re = std::clamp((int)(G * reeval_frac + 0.5f), 0, G);
+    for (int i = 0; i < G; ++i) {
+      games[i].want_reeval = (i >= G - n_re);
+    }
+  }
+
   void reset_game(GameSlot& g) {
+    g.in_reeval = false;
+    if (g.want_reeval && saved_size >= 2048) {
+      const SavedPos& sp = saved_pool[g.rng.next() % saved_size];
+      g.in_reeval = true;
+      g.reeval_src = sp;
+      g.root_board = sp.board;
+      g.prev_board = sp.prev_board;
+      g.has_prev = sp.has_prev;
+      g.hist_len = 1;
+      g.hash_hist[0] = g.root_board.hash;
+      g.clear_tree();
+      g.move_active = false;
+      g.waiting_nn = false;
+      g.resign_streak = 0;
+      g.resign_side = 0;
+      g.disable_resign = true;
+      g.start_bucket = sp.piece_bucket;
+      g.traj.clear();
+      return;
+    }
+
+    if (fork_p > 0.0f && saved_size >= 2048 && g.rng.uniform() < fork_p) {
+      if (alt_fork_p > 0.0f && alt_size >= 1024 && g.rng.uniform() < alt_fork_p) {
+        const AltForkPos& ap = alt_pool[g.rng.next() % alt_size];
+        g.root_board = ap.board;
+        g.prev_board = ap.prev_board;
+        g.has_prev = true;
+      } else {
+        const SavedPos& sp = saved_pool[g.rng.next() % saved_size];
+        g.root_board = sp.board;
+        g.prev_board = sp.prev_board;
+        g.has_prev = sp.has_prev;
+      }
+      g.hist_len = 1;
+      g.hash_hist[0] = g.root_board.hash;
+      g.clear_tree();
+      g.move_active = false;
+      g.waiting_nn = false;
+      g.resign_streak = 0;
+      g.resign_side = 0;
+      g.disable_resign = (g.rng.uniform() < cfg.resign_disable_p);
+      g.start_bucket = 1;
+      g.traj.clear();
+      return;
+    }
+
     float r = g.rng.uniform();
     const std::string* chosen = nullptr;
     uint8_t bkt = 2;
@@ -415,13 +517,16 @@ struct Engine {
 
   void start_move(GameSlot& g) {
     g.move_active = true;
-    g.is_full = (g.rng.uniform() < cfg.p_full);
-    g.move_budget = g.is_full ? cfg.n_full : cfg.n_fast;
+    if (g.in_reeval) {
+      g.is_full = true;
+      g.move_budget = reeval_sims;
+    } else {
+      g.is_full = (g.rng.uniform() < cfg.p_full);
+      g.move_budget = g.is_full ? cfg.n_full : cfg.n_fast;
+    }
     g.sims_done = 0;
     g.root_noise_applied = false;
     g.gumbel_init = false;
-    // Note: if reusing tree, count reused visits? No: run move_budget NEW playouts
-    // (or cap total visits at move_budget + existing/2) so search effort is crisp and predictable.
   }
 
   // Apply Dirichlet noise to root children (PUCT mode, full searches only)
@@ -973,6 +1078,92 @@ struct Engine {
       }
     }
 
+    // Fast path for Selective Deep Root Re-Evaluation (no full game rollout!)
+    if (g.in_reeval) {
+      TrainSample smp{};
+      g.root_board.pack_lc0(smp.board, g.has_prev ? &g.prev_board : nullptr, 0, 0);
+      smp.has_policy = 1;
+      smp.piece_bucket = g.reeval_src.piece_bucket;
+
+      struct PEnt { uint16_t idx; float p; };
+      PEnt pe[MAX_LEGAL];
+      int pn = 0;
+      for (int i = 0; i < nc; ++i) {
+        if (pi[i] > 1e-5f) pe[pn++] = {(uint16_t)g.pool[fc + i].lc0_idx, pi[i]};
+      }
+      if (pn > MAX_POLICY_SPARSE) {
+        std::partial_sort(pe, pe + MAX_POLICY_SPARSE, pe + pn,
+                          [](const PEnt& a, const PEnt& b) { return a.p > b.p; });
+        pn = MAX_POLICY_SPARSE;
+      }
+      float renorm = 0.0f;
+      for (int i = 0; i < pn; ++i) renorm += pe[i].p;
+      float inv = (renorm > 0.0f) ? (1.0f / renorm) : 1.0f;
+      smp.pol_count = (uint16_t)pn;
+      for (int i = 0; i < pn; ++i) {
+        smp.pol_idx[i] = pe[i].idx;
+        smp.pol_prob[i] = pe[i].p * inv;
+      }
+
+      float fresh_soft[3] = {soft_w, soft_d, soft_l};
+      float rqb = reeval_q_blend;
+      for (int k = 0; k < 3; ++k) {
+        smp.soft_wdl[k] = fresh_soft[k];
+        smp.z_wdl[k] = g.reeval_src.st_wdl[k];
+        smp.wdl_target[k] = (1.0f - rqb) * g.reeval_src.z_wdl[k] + rqb * fresh_soft[k];
+      }
+      smp.mlh = g.reeval_src.mlh;
+      std::memcpy(smp.future_board, g.reeval_src.future_board, 64);
+      smp.opp_move_flat = g.reeval_src.opp_move_flat;
+      smp.has_opp_move = g.reeval_src.has_opp_move;
+
+      struct QEnt { uint16_t idx; float q; uint32_t n; };
+      QEnt qe[MAX_LEGAL];
+      int qn = 0;
+      for (int i = 0; i < nc; ++i) {
+        if (n_arr[i] >= 2) qe[qn++] = {(uint16_t)g.pool[fc + i].lc0_idx, q_arr[i], n_arr[i]};
+      }
+      if (qn > MAX_CHILD_Q) {
+        std::partial_sort(qe, qe + MAX_CHILD_Q, qe + qn,
+                          [](const QEnt& a, const QEnt& b) { return a.n > b.n; });
+        qn = MAX_CHILD_Q;
+      }
+      smp.child_q_count = (uint8_t)qn;
+      for (int i = 0; i < qn; ++i) {
+        smp.child_q_idx[i] = qe[i].idx;
+        smp.child_q_val[i] = qe[i].q;
+        smp.child_q_wt[i]  = std::sqrt((float)qe[i].n);
+      }
+
+      thread_samples[tid].push_back(smp);
+      ++loc_moves;
+      ++loc_full;
+      reset_game(g);
+      return;
+    }
+
+    // Optional counterfactual 2nd-best move capture for Buffer-Forked Self-Play
+    if (alt_fork_p > 0.0f && (int)g.traj.size() >= 6 && g.root_board.piece_count() >= 6 &&
+        std::fabs(best_q) < 0.60f && nc >= 2) {
+      int alt_ci = -1;
+      float alt_q = -2.0f;
+      for (int i = 0; i < nc; ++i) {
+        if (i == chosen_ci || n_arr[i] < 2) continue;
+        if (q_arr[i] > alt_q && q_arr[i] >= best_q - 0.14f) {
+          alt_q = q_arr[i];
+          alt_ci = i;
+        }
+      }
+      if (alt_ci >= 0 && g.rng.uniform() < 0.15f) {
+        Board ab = g.root_board;
+        ab.make_move(Move(g.pool[fc + alt_ci].move_data));
+        Move tmp_leg[MAX_LEGAL];
+        if (!ab.is_insufficient_material() && ab.rule50 < 95 && ab.gen_legal(tmp_leg) > 0) {
+          thread_alt[tid].push_back({ab, g.root_board});
+        }
+      }
+    }
+
     // 5. Record ply into game trajectory
     PlyRecord rec{};
     uint8_t rep0 = (g.count_reps(g.root_board.hash, nullptr, 0) >= 2) ? 1 : 0;
@@ -1110,6 +1301,8 @@ struct Engine {
       cur_wdl[2] = (res_after < 0) ? 1.0f : 0.0f;
 
       auto& out_vec = thread_samples[tid];
+      auto& sav_vec = thread_saved[tid];
+      int saved_from_game = 0;
       for (int t = T - 1; t >= 0; --t) {
         // Flip cur_wdl from ply t+1 POV to ply t POV
         std::swap(cur_wdl[0], cur_wdl[2]);
@@ -1185,6 +1378,34 @@ struct Engine {
           smp.has_opp_move = 0;
         }
         out_vec.push_back(smp);
+
+        // Capture up to 4 sharp / high-surprise real middlegame-endgame positions per game into saved_pool
+        if (saved_from_game < 4 && t >= 6 && t + 4 < T && pr.raw_board.piece_count() >= 6) {
+          float q_soft_t = pr.soft_wdl[0] - pr.soft_wdl[2];
+          float q_z_t = z_for_t[0] - z_for_t[2];
+          bool sharp = (std::fabs(pr.best_q) < 0.65f) || (std::fabs(q_soft_t - q_z_t) > 0.35f);
+          if (sharp && g.rng.uniform() < 0.25f) {
+            SavedPos sp{};
+            sp.board = pr.raw_board;
+            if (t > 0) {
+              sp.prev_board = g.traj[t - 1].raw_board;
+              sp.has_prev = true;
+            } else {
+              sp.has_prev = false;
+            }
+            for (int k = 0; k < 3; ++k) {
+              sp.z_wdl[k] = z_for_t[k];
+              sp.st_wdl[k] = st_w[k];
+            }
+            sp.mlh = smp.mlh;
+            std::memcpy(sp.future_board, smp.future_board, 64);
+            sp.opp_move_flat = smp.opp_move_flat;
+            sp.has_opp_move = smp.has_opp_move;
+            sp.piece_bucket = smp.piece_bucket;
+            sav_vec.push_back(sp);
+            ++saved_from_game;
+          }
+        }
       }
       reset_game(g);
     } else {
@@ -1242,7 +1463,11 @@ struct Engine {
   // Wave Step 2: Scatter NN legal probabilities & WDL back to leaves, backprop, finish moves/games
   void step_backprop(int B, const int32_t* game_ids, const float* legal_probs, const float* wdl_3) {
     int nt = (int)thread_samples.size();
-    for (int t = 0; t < nt; ++t) thread_samples[t].clear();
+    for (int t = 0; t < nt; ++t) {
+      thread_samples[t].clear();
+      thread_saved[t].clear();
+      thread_alt[t].clear();
+    }
 
     uint64_t sum_moves = 0, sum_full = 0, sum_games = 0, sum_win = 0, sum_draw = 0;
     uint64_t sum_resign = 0, sum_maxply = 0, sum_mate = 0, sum_plies = 0;
@@ -1343,6 +1568,16 @@ struct Engine {
         ++sq_count;
         ++stats.samples_pushed;
       }
+      for (const auto& sp : thread_saved[t]) {
+        saved_pool[saved_write] = sp;
+        saved_write = (saved_write + 1) % SAVED_CAP;
+        if (saved_size < SAVED_CAP) ++saved_size;
+      }
+      for (const auto& ap : thread_alt[t]) {
+        alt_pool[alt_write] = ap;
+        alt_write = (alt_write + 1) % ALT_CAP;
+        if (alt_size < ALT_CAP) ++alt_size;
+      }
     }
 
     stats.total_evals += (uint64_t)B;
@@ -1439,6 +1674,10 @@ void sp_get_stats(void* h, SelfPlayStats* out) {
 
 void sp_clear_cache(void* h) {
   static_cast<Engine*>(h)->clear_cache();
+}
+
+void sp_set_reeval(void* h, float fork_p, float reeval_frac, int reeval_sims, float reeval_q_blend, float alt_fork_p) {
+  static_cast<Engine*>(h)->set_reeval(fork_p, reeval_frac, reeval_sims, reeval_q_blend, alt_fork_p);
 }
 
 } // extern "C"

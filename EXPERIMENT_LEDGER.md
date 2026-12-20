@@ -232,3 +232,24 @@
       - vs **Stockfish 12 NNUE (1t, ~3544 CCRL 40/15 / ~3656 Blitz):** **`5-7-8` (`45.00%`, `-35 Elo` -> `~3509` / `~3621` Blitz, `Ptnml [0,2,8,0,0]`)**
       - vs **Stockfish 19 `UCI_Elo=3190` (1t, calibrated `+70 Elo` above SF10):** **`7-2-11` (`62.50%`, `+89 Elo`, LOS `97.51%`, `PairsRatio 5.00`)**
       - vs **Stockfish 19 Full (1t, ~3750+ CCRL):** **`0-13-7` (`17.50%`, `-269 Elo` -> `~3480+` CCRL, `0` forfeits!)**
+
+## Phase 4: Position Re-Evaluation, Counterfactual Forking & 2-Stage Growing (`exp/pos-reeval`)
+
+1. **Controlled 200s Probe Campaign (`X0..X5`, `Y1..Y4`, `Z1..Z3` — 13 Probes, 500+ H2H Games):**
+   - Implemented lock-free `saved_pool` (`65k` recent sharp/high-surprise positions) + counterfactual 2nd-best-move `alt_pool` (`32k` positions after `Q_2nd >= best_q - 0.14`) and pure no-rollout deep root re-evaluation (`sp_set_reeval`) in [mcts_selfplay.cpp](cpp/mcts_selfplay.cpp).
+   - **`x2_altfork` (`--fork-p 0.35 --alt-fork-p 0.50 --fork-start 0.12`) vs Attempt 12 recipe (`x0_base`):**
+     - **`20-7-13` (`66.25%`, `+117 Elo`, LOS `99.87%`, `PairsRatio 11.00`) @ `400n`** and **`23-11-6` (`65.00%`, `+108 Elo`, LOS `98.47%`) @ `2000n`** — pooled **`43-18-19` (`65.62%`, `+112 Elo`, LOS `99.99%`)**!
+     - `x1_fork30` (direct forks, `alt=0.0`): `+44 Elo` (`19-14-7`), confirming `+73 Elo` came specifically from counterfactual 2nd-best moves!
+   - **`Z1..Z3` vs `x2_altfork` @ `2000n`:** `z1_alt85` (`alt=0.85`, `+44 Elo`, `T3=50.9%, T5=67.5%, NLL*=2.399`), `z3_early05` (`start=0.05`, `+53 Elo`, `18-12-10`, LOS `86.3%`), `z2_alt100` (`+17 Elo`, `Q_MSE=0.415`).
+   - **Zero-rollout re-evaluation verdict:** Early continuous re-eval (`x3_reeval25`) regressed `-285 Elo` (`4-31-5`); late-cooldown `N=128` re-eval (`x4_late_re`) beat `x0_base` alone (`+53 Elo`, `20-14-6`), but stacking it on `x2_altfork` (`y1_stack_alt_late`) lost `-98 Elo` (`10-21-9`, LOS `99.6%`) to pure `x2_altfork` at `2000n` — proving fresh terminal `z` on short counterfactual continuations outperforms stale-`z` zero-rollout re-eval at deep search.
+2. **Official 1-Hour Attempt 13 (`runs/attempt_13/final.pt`):** Clean A/B adding `--fork-p 0.35 --alt-fork-p 0.80 --fork-start 0.06` to Attempt 12 (`128 -> 160`, `3.98M`, `grow_lr_scale=0.90`).
+   - **`3,585.49s`**, **`380,895` games** (all-time record, `+31.8k` over A12!), **`963.6M` evals (`268.7k/s`)**, `33,708` steps.
+   - Reached **`Q_MSE=0.3916` / `Jitter=0.1174` already by minute 45** (`15m` faster than A12!) and set all-time **`SF_T1 = 34.0%`**, **but suffered 3 post-growth LR instability spikes (`t=1441s, 1952s, 2552s`, `pol 1.13->1.34`, `tac 0.004->0.026`)** and kept off-policy `alt-fork` active through final cooldown.
+   - Tied A12 at `2000n` (`19-20-21`, `49.2%`) and `10,000n` (`6-7-7`, `47.5%`); scored `5-7-8` (`45.0%`, `0` forfeits) vs full-strength `Stockfish 11` (1t).
+3. **Official 1-Hour Attempt 14 (`runs/attempt_14/final.pt`):** 2-Stage `Net2WiderNet` (`hybrid_6c2a_128 -> 160 -> 192`, `2.58M -> 3.98M -> 5.52M` at `t=16.2m, 37.8m`) + spike-free `--grow-lr-scale 0.74 --grad-clip 1.0` + `250`-step post-growth warmup + counterfactual forking.
+   - **`3,585.55s`**, **zero LR spikes**, **`361,449` games**, `884.4M` evals (`246.6k/s`), `31,468` steps; all-time best training losses (`pol=1.146, wdl=0.709, fut=0.309`) and all-time offline policy records (`SF_T3=64.7%`, `SF_T5=79.8%`, `NLL*=2.014`).
+   - Benchmarked `hybrid_6c2a_192` (`5.52M`) at `157.2k` real NPS in `UCI v7`. Lost `14-23-23 (42.5%, -53 Elo)` to A12 at `2000n` because `C=192` only had 22 minutes (`~8k` steps) to converge its value head (`Q_MSE 0.3992` vs `0.3934`) — proving **`hybrid_6c2a_160` (`3.98M`) is compute-optimal for 1 hour**, while **2-stage `128 -> 160 -> 192` (`5.52M`) is tailored for the 2-hour rung**.
+   - Added `--fork-end` to [train.py](train.py) so the next 1-hour run (Attempt 15) can combine spike-free `grow_lr_scale=0.74 / grad_clip=1.0`, optimal 1-hour `128 -> 160` width, and counterfactual forking annealed off (`--fork-end 0.72`) before cosine cooldown.
+4. **`UCI v8` Zero-Copy Optimization & Deep-Search `pst` Scaling Reversal:**
+   - Replaced `PendingLeaf` per-sim zero-init/copy with in-place `pend.emplace_back()`, pre-multiplied `c_sqrt`, and fast small-`N` log in [uci_mcts.cpp](cpp/uci_mcts.cpp).
+   - **Important calibration lesson:** On Attempt 12 (`T_pol*=2.51`), `pst=1.85–1.90` beat `1.45` by `+96 Elo` (`LOS 99.65%`) at `2000n`, **yet reversed to `-89 Elo` (`3-8-9`, LOS `97.5%`) at `10,000n`** and dropped `45.0% -> 35.0%` vs `Stockfish 12 NNUE` at `8+0.08` (pooled 40g vs SF12 NNUE: `8-16-16`, `40.0%`, zero 0-2 sweeps). Shallow `2000n` trees favor higher `pst` to compensate for limited exploration, whereas `10k–50k`-node searches peak at `pst=1.45–1.55, vst=0.90`.
