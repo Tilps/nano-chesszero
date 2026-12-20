@@ -30,6 +30,7 @@ class MuonAdamW:
         lr_adam: float = 1.5e-3,
         momentum: float = 0.95,
         weight_decay: float = 1e-4,
+        weight_decay_muon: float | None = None,
         ns_steps: int = 5,
     ):
         muon_params: List[torch.nn.Parameter] = []
@@ -40,7 +41,7 @@ class MuonAdamW:
             if not p.requires_grad:
                 continue
             is_head_or_embed = any(
-                k in name for k in ("stem", "embed", "pos_emb", "rel_bias", "smol_", "head", "wdl", "mlh", "fut", "cq_", "opp_", "val_fc", "val_proj", "policy_head", "tac_head")
+                k in name for k in ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "val_fc", "val_proj", "policy_head", "tac_head")
             )
             if (p.ndim == 2 or p.ndim == 4) and not is_head_or_embed and min(p.shape[0], p.numel() // p.shape[0]) >= 16:
                 muon_params.append(p)
@@ -55,6 +56,7 @@ class MuonAdamW:
         self.lr_scale = 1.0
         self.momentum = momentum
         self.weight_decay = weight_decay
+        self.weight_decay_muon = weight_decay if weight_decay_muon is None else weight_decay_muon
         self.ns_steps = ns_steps
         self.bufs = [torch.zeros_like(p) for p in muon_params]
 
@@ -98,7 +100,7 @@ class MuonAdamW:
     def step(self) -> None:
         self.adam.step()
         lr = self.lr_muon_base * self.lr_scale
-        wd = self.weight_decay
+        wd = self.weight_decay_muon
         mom = self.momentum
 
         for r, c, transposed, aspect, idxs in self.shape_groups:

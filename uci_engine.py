@@ -152,7 +152,7 @@ class NativeUciRunner:
                  use_unc_weight: bool = False, depth_alpha: float = 0.35, cert_beta: float = 0.0,
                  fp16: bool = False, fp8: bool = False, spf: float = 1.50, sp_min_frac: float = 0.38,
                  tm_div: float = 15.5, tm_overhead: float = 45.0, sp_min_nodes: int = 14000,
-                 dag_mode: int = 1, telemetry: bool = False):
+                 dag_mode: int = 1, telemetry: bool = False, tm_open_curve: bool = False):
         self.ckpt_path = ckpt_path
         self.use_ema = use_ema
         self.mb = minibatch
@@ -182,6 +182,8 @@ class NativeUciRunner:
         self.tm_overhead = tm_overhead
         self.sp_min_nodes = sp_min_nodes
         self.telemetry = telemetry
+        self.tm_open_curve = tm_open_curve
+        self.move_num = 0
         self._ready = False
         self.eng = None
 
@@ -367,6 +369,9 @@ class NativeUciRunner:
             overhead = self.tm_overhead
             usable = max(10.0, rem - overhead)
             base_ms = usable / self.tm_div + 0.90 * inc
+            if self.tm_open_curve and self.move_num < 10:
+                open_mult = 0.50 + 0.05 * self.move_num
+                base_ms = base_ms * open_mult
             base_ms = min(base_ms, usable * 0.42)
             hard_ms = min(usable * 0.50, base_ms * 2.40)
             adaptive = True
@@ -487,9 +492,10 @@ class NativeUciRunner:
                 inflight_slot = -1
 
         el_s = max(1e-4, time.perf_counter() - t0)
-        if timed and adaptive and base_ms > 1.0:
+        if timed and adaptive and base_ms > 1.0 and (not self.tm_open_curve or self.move_num >= 10):
             used_ratio = (el_s * 1000.0) / base_ms
             self.log_pace = max(0.3, min(2.0, self.log_pace - 0.12 * math.log(max(0.2, min(3.0, used_ratio)))))
+        self.move_num += 1
 
         out_uci = ctypes.create_string_buffer(16)
         out_cp = ctypes.c_int(0)
@@ -535,6 +541,7 @@ class NativeUciRunner:
                 self._ensure_ready()
                 self.lib.uci_newgame(self.eng)
                 self.log_pace = 1.00
+                self.move_num = 0
             elif cmd == "position":
                 self._ensure_ready()
                 fen = "startpos"
@@ -613,6 +620,7 @@ def main():
     ap.add_argument("--no-dag", action="store_true")
     ap.add_argument("--no-async", action="store_true")
     ap.add_argument("--telemetry", action="store_true")
+    ap.add_argument("--tm-open-curve", action="store_true")
     args = ap.parse_args()
     runner = NativeUciRunner(
         args.ckpt, use_ema=(not args.latest), minibatch=args.minibatch,
@@ -625,7 +633,7 @@ def main():
         cert_beta=args.cert_beta, fp16=(args.fp16 and not args.bf16), fp8=args.fp8,
         spf=args.spf, sp_min_frac=args.sp_min_frac,
         tm_div=args.tm_div, tm_overhead=args.tm_overhead, sp_min_nodes=args.sp_min_nodes,
-        dag_mode=args.dag_mode, telemetry=args.telemetry,
+        dag_mode=args.dag_mode, telemetry=args.telemetry, tm_open_curve=args.tm_open_curve,
     )
     runner.run_uci()
 

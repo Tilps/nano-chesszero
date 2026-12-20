@@ -438,6 +438,22 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 16, 128, 0.35, 6, args.td_lambda)
 
+    if args.schedule == "v12_2h":
+        # 2-hour rung schedule: fast early volume -> deep tactical middlegame finish (N: 16->24->40->64->96->128)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.03:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.10:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.28:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 40, 40, args.p_full, 8, args.td_lambda)
+        elif frac < 0.55:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.80:
+            return (0.03, 0.05, 0.70, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.03, 0.05, 0.70, 0.22, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
+
     if args.schedule == "v11_deep":
         # Deeper middlegame tactical search (N: 16 -> 24 -> 40 -> 64 -> 96) + calibrated resign from 0.12
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -641,7 +657,8 @@ def compute_loss(
         total = total + 0.35 * loss_qaux + 0.30 * loss_fut + 0.45 * loss_cq
 
         if tac_target is not None and "tac" in out:
-            loss_tac = F.binary_cross_entropy_with_logits(out["tac"].float(), tac_target)
+            tac_smooth = tac_target * 0.99 + 0.005
+            loss_tac = F.binary_cross_entropy_with_logits(out["tac"].float(), tac_smooth)
             total = total + 0.25 * loss_tac
 
         if opp_target is not None and has_opp is not None and "opp_pol" in out:
@@ -716,17 +733,20 @@ def main():
     ap.add_argument("--surprise-weight", type=float, default=0.0, help="KataGo policy surprise weight alpha")
     ap.add_argument("--batch-size", type=int, default=1024)
     ap.add_argument("--sample-reuse", type=float, default=3.0)
+    ap.add_argument("--sample-reuse-late", type=float, default=0.0, help="Optional late-run sample_reuse after --reuse-late-frac")
+    ap.add_argument("--reuse-late-frac", type=float, default=0.36)
     ap.add_argument("--replay-cap", type=int, default=1_500_000)
     ap.add_argument("--window-scale", type=float, default=12.0, help="KataGo growing window coefficient")
     ap.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
     ap.add_argument("--lr-muon", type=float, default=0.015)
+    ap.add_argument("--wd-muon", type=float, default=0.04, help="Decoupled weight decay on Muon trunk matrices (prevents weight explosion)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--no-swa-reset", action="store_true")
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10_pcr", "v11_deep", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "pcr1"])
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--save-every", type=float, default=900.0)
@@ -793,7 +813,8 @@ def main():
         fim = FusedInfer(unpacker, im, is_nhwc, infer_dtype).eval()
         ic = torch.compile(fim, mode=("max-autotune" if args.max_autotune else "reduce-overhead"))
         if args.opt == "muon":
-            o = MuonAdamW(cur_model, lr_muon=args.lr_muon * lr_mult, lr_adam=args.lr_adam * lr_mult, weight_decay=1e-4)
+            o = MuonAdamW(cur_model, lr_muon=args.lr_muon * lr_mult, lr_adam=args.lr_adam * lr_mult,
+                          weight_decay=1e-4, weight_decay_muon=args.wd_muon)
         else:
             o = torch.optim.AdamW(cur_model.parameters(), lr=args.lr_adam * lr_mult, betas=(0.9, 0.98), weight_decay=1e-4, fused=True)
         return im, fused_syncer, eu, tc, fim, ic, o
@@ -1114,10 +1135,11 @@ def main():
             t_pop_acc += time.perf_counter() - tp0
 
             # ---- B. Zero-Stall GPU Training Steps ----
-            if replay.size >= 4096 and pending_new_samples * args.sample_reuse >= args.batch_size:
+            cur_reuse = args.sample_reuse_late if (args.sample_reuse_late > 0.0 and frac >= args.reuse_late_frac) else args.sample_reuse
+            if replay.size >= 4096 and pending_new_samples * cur_reuse >= args.batch_size:
                 t1 = time.perf_counter()
-                n_steps = min(48, int((pending_new_samples * args.sample_reuse) // args.batch_size))
-                pending_new_samples -= (n_steps * args.batch_size) / args.sample_reuse
+                n_steps = min(48, int((pending_new_samples * cur_reuse) // args.batch_size))
+                pending_new_samples -= (n_steps * args.batch_size) / cur_reuse
 
                 model.train()
                 cd_start = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
