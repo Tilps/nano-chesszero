@@ -341,3 +341,17 @@
     - vs 1-core **`Stockfish 12 NNUE`** (20g): **`4W-8L-8D` (`40.0%`, zero 0-2 sweeps)**
     - vs 1-core **`Stockfish 13`** (20g): **`3W-9L-8D` (`35.0%`, zero 0-2 sweeps, `+75 Elo` over `run_2h_2`!)**
     - vs 1-core **`Stockfish 15`** (20g): `0W-12L-8D` (`20.0%`) — 60-game autopsy confirmed `--tm-open-curve` shifted `+1.1s` from moves 1–10 into moves 11–35 (`103->125ms` p50), leaving **gradual positional + tactical value depth (`17/29` gradual losses, `Q_MSE_sf=0.150`, `Bias=+0.16`)** as the remaining ~180–220 Elo gap to AVX-512 1-core SF15.
+
+
+---
+
+## Phase 7 — Backporting 2-Hour Discoveries to the 1-Hour Rung (Attempt 17)
+
+### 7.1 Attempt 17 (`runs/attempt_17/final.pt`, 1 Hour, Moonlight Muon + `160_bh` + `wdl_w=2.5` + Late `reuse=2.15`)
+- **Recipe:** `hybrid_6c2a_128 -> hybrid_6c2a_160_bh` (`4.38M`, `grow_frac=0.30`), Moonlight Muon (`wd_muon=0.04`, `grad_clip=1.6`, `grow_lr_scale=0.78`, `cd_start=0.62`), `v7`, `wdl_weight=2.5`, `sample_reuse 1.25->2.15` after `0.36`, `resign=0.90 (14%)`, early-only `alt-fork (0.05..0.22)`.
+- **Totals:** `3,585.81s`, `362,583` games, `892.1M` evals (`248.8k/s`), `40,446` steps, **0 spikes**, all conv/attn trunk weights `<4.2`, `pol=1.142` (all-time lowest 1h training policy loss).
+- **Offline Diagnostics (1,257 SF11/12 moves):** Policy beat A12 (`Top1=40.9% vs 40.5%`, `Top5=85.8% vs 85.1%`, `Rank=3.11 vs 3.17`, `NLL*=1.773 vs 1.806`, `Jitter=0.1195 vs 0.1245`, `Bias=-0.024 vs -0.035`), **but value overfit (`WDL_NLL=0.867` vs A12 `0.821`, `T_val*=1.10`, `Q_MSE=0.1823` vs `0.1797`)**.
+- **H2H vs Attempt 12 (`pst=1.45, vst=0.90`):**
+  - `2000n` (60g): `11W-19L-30D` (`43.33%`, `-47 Elo`, `Ptnml [3,9,11,7,0]`)
+  - `10,000n` (40g): **`8W-8L-24D` (`50.00%`, `±0 Elo`, `Ptnml [0,5,10,5,0]`, zero 0-2 sweeps)**.
+- **Root Cause (Clear Cross-Run Pattern):** Combining the larger value head (`160_bh`, `2×` wider `val_fc` = `786k` params under AdamW `wd=1e-4`) + `wdl_weight=2.5` + high late `sample_reuse=2.15` systematically degraded `WDL_NLL` across runs (`run_2h_1`: `0.782` -> `run_2h_2`: `0.792` -> `run_2h_3`: `0.821` -> `Attempt 17`: `0.867`), hurting shallow `2000n` play while Moonlight Muon's policy kept `10,000n` even. Next 1-hour backport (**Attempt 18**) should isolate **Moonlight Muon + `resign=0.90` + lean `6c2a_160` (`wdl_weight=2.0`, `reuse=1.25->1.50`)** cleanly!
