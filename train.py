@@ -1,0 +1,1163 @@
+"""Fast 1-hour from-scratch tabula rasa Lc0 RL trainer v2 ("NanoGPT for Lc0 RL").
+Key speed & quality breakthroughs in v2:
+  - GPU-resident Ring ReplayBuffer (~1.17 GB VRAM -> <0.15 ms sampling, ~4x faster training!)
+  - Zero per-step CPU-GPU syncs (GPU loss accumulators + _foreach_lerp_ EMA)
+  - 2-Bank Ping-Pong Async Self-Play (overlaps CPU select+backprop with GPU CUDA Graph!)
+  - TD(lambda) smooth multi-step value targets + self-play exact mate solver
+  - Optional rules-only 16-plane auxiliary tactical head (--tac-aux, 0 ms eval cost)
+  - Optional KataGo policy surprise weighting (--surprise-weight)
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import ctypes
+import gzip
+import json
+import math
+import shutil
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from fp8_utils import convert_to_fp8_infer, sync_weights_fp8
+from model import BitboardUnpacker, build_model, export_to_lc0_pbgz
+from muon import MuonAdamW
+from net2wider import widen_hybrid_model
+
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.allow_tf32 = True
+torch.backends.cudnn.benchmark = True
+
+MAX_LEGAL = 218
+MAX_POLICY_SPARSE = 64
+MAX_CHILD_Q = 16
+PACKED_BYTES = 336
+
+
+# ---- Exact ctypes structs matching cpp/mcts_selfplay.cpp ----
+class SelfPlayConfig(ctypes.Structure):
+    _fields_ = [
+        ("mode", ctypes.c_int),
+        ("n_fast", ctypes.c_int),
+        ("n_full", ctypes.c_int),
+        ("p_full", ctypes.c_float),
+        ("cpuct", ctypes.c_float),
+        ("cpuct_root", ctypes.c_float),
+        ("fpu_red", ctypes.c_float),
+        ("fpu_red_root", ctypes.c_float),
+        ("dir_alpha", ctypes.c_float),
+        ("dir_eps", ctypes.c_float),
+        ("forced_k", ctypes.c_float),
+        ("p6_blunder_tau", ctypes.c_float),
+        ("gumbel_m", ctypes.c_int),
+        ("gumbel_c_visit", ctypes.c_float),
+        ("gumbel_c_scale", ctypes.c_float),
+        ("soft_beta", ctypes.c_float),
+        ("deblunder_tau", ctypes.c_float),
+        ("q_blend", ctypes.c_float),
+        ("td_lambda", ctypes.c_float),
+        ("temp_open", ctypes.c_float),
+        ("temp_plies", ctypes.c_int),
+        ("temp_late", ctypes.c_float),
+        ("resign_thresh", ctypes.c_float),
+        ("resign_plies", ctypes.c_int),
+        ("resign_disable_p", ctypes.c_float),
+        ("max_plies", ctypes.c_int),
+        ("detect_mate_in_1", ctypes.c_int),
+        ("tree_reuse", ctypes.c_int),
+        ("compute_leaf_tac", ctypes.c_int),
+        ("num_threads", ctypes.c_int),
+        ("seed", ctypes.c_uint64),
+    ]
+
+
+class SelfPlayStats(ctypes.Structure):
+    _fields_ = [
+        ("total_evals", ctypes.c_uint64),
+        ("total_moves", ctypes.c_uint64),
+        ("total_games", ctypes.c_uint64),
+        ("games_win", ctypes.c_uint64),
+        ("games_draw", ctypes.c_uint64),
+        ("games_resign", ctypes.c_uint64),
+        ("games_maxply", ctypes.c_uint64),
+        ("games_mate", ctypes.c_uint64),
+        ("total_plies", ctypes.c_uint64),
+        ("full_moves", ctypes.c_uint64),
+        ("samples_pushed", ctypes.c_uint64),
+        ("samples_dropped", ctypes.c_uint64),
+    ]
+
+
+SAMPLE_DTYPE = np.dtype(
+    [
+        ("board", np.uint8, (PACKED_BYTES,)),
+        ("pol_idx", np.uint16, (MAX_POLICY_SPARSE,)),
+        ("pol_prob", np.float32, (MAX_POLICY_SPARSE,)),
+        ("pol_count", np.uint16),
+        ("has_policy", np.uint8),
+        ("piece_bucket", np.uint8),
+        ("wdl_target", np.float32, (3,)),
+        ("soft_wdl", np.float32, (3,)),
+        ("z_wdl", np.float32, (3,)),
+        ("mlh", np.float32),
+        ("future_board", np.uint8, (64,)),
+        ("child_q_idx", np.uint16, (MAX_CHILD_Q,)),
+        ("child_q_val", np.float32, (MAX_CHILD_Q,)),
+        ("child_q_wt", np.float32, (MAX_CHILD_Q,)),
+        ("child_q_count", np.uint8),
+        ("has_opp_move", np.uint8),
+        ("opp_move_flat", np.uint16),
+        ("pad", np.uint8, (8,)),
+    ],
+    align=True,
+)
+
+
+def load_lib() -> ctypes.CDLL:
+    lib_path = Path(__file__).parent / "cpp" / "libselfplay.so"
+    lib = ctypes.CDLL(str(lib_path))
+    lib.sp_sizeof_packed_board.restype = ctypes.c_int
+    lib.sp_sizeof_train_sample.restype = ctypes.c_int
+    lib.sp_max_legal.restype = ctypes.c_int
+    assert lib.sp_sizeof_packed_board() == PACKED_BYTES
+    assert lib.sp_max_legal() == MAX_LEGAL
+    assert lib.sp_sizeof_train_sample() == SAMPLE_DTYPE.itemsize, (
+        f"TrainSample size mismatch: C++={lib.sp_sizeof_train_sample()} vs numpy={SAMPLE_DTYPE.itemsize}"
+    )
+
+    lib.sp_create.argtypes = [ctypes.c_int, ctypes.POINTER(SelfPlayConfig)]
+    lib.sp_create.restype = ctypes.c_void_p
+    lib.sp_destroy.argtypes = [ctypes.c_void_p]
+    lib.sp_load_fens.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+    lib.sp_set_curriculum.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_float, ctypes.c_float,
+        ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float,
+    ]
+    lib.sp_reset_all_games.argtypes = [ctypes.c_void_p]
+    lib.sp_step_select.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+    ]
+    lib.sp_step_select.restype = ctypes.c_int
+    lib.sp_step_backprop.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+    ]
+    lib.sp_pop_samples.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    lib.sp_pop_samples.restype = ctypes.c_int
+    lib.sp_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(SelfPlayStats)]
+    lib.sp_clear_cache.argtypes = [ctypes.c_void_p]
+    return lib
+
+
+class GpuReplayBuffer:
+    """Zero-stall GPU-resident KataGo dynamic-window ring buffer (~1.17 GB VRAM for 1.5M samples)."""
+    def __init__(self, capacity: int = 1_500_000, min_window: int = 32_768, window_scale: float = 12.0):
+        self.cap = capacity
+        self.min_window = min_window
+        self.window_scale = window_scale
+        self.board = torch.empty((capacity, PACKED_BYTES), dtype=torch.uint8, device="cuda")
+        self.pol_idx = torch.empty((capacity, MAX_POLICY_SPARSE), dtype=torch.uint16, device="cuda")
+        self.pol_prob = torch.empty((capacity, MAX_POLICY_SPARSE), dtype=torch.float16, device="cuda")
+        self.has_policy = torch.empty((capacity,), dtype=torch.uint8, device="cuda")
+        self.wdl_target = torch.empty((capacity, 3), dtype=torch.float16, device="cuda")
+        self.soft_wdl = torch.empty((capacity, 3), dtype=torch.float16, device="cuda")
+        self.st_wdl = torch.empty((capacity, 3), dtype=torch.float16, device="cuda")
+        self.mlh = torch.empty((capacity,), dtype=torch.float16, device="cuda")
+        self.future_board = torch.empty((capacity, 64), dtype=torch.uint8, device="cuda")
+        self.child_q_idx = torch.empty((capacity, MAX_CHILD_Q), dtype=torch.uint16, device="cuda")
+        self.child_q_val = torch.empty((capacity, MAX_CHILD_Q), dtype=torch.float16, device="cuda")
+        self.child_q_wt = torch.empty((capacity, MAX_CHILD_Q), dtype=torch.float16, device="cuda")
+        self.has_opp_move = torch.empty((capacity,), dtype=torch.uint8, device="cuda")
+        self.opp_move_flat = torch.empty((capacity,), dtype=torch.uint16, device="cuda")
+        self.write_pos = 0
+        self.size = 0
+        self.total_added = 0
+
+    def _put_slice(self, dst_start: int, arr: np.ndarray) -> None:
+        end = dst_start + len(arr)
+        self.board[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["board"])), non_blocking=True)
+        self.pol_idx[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["pol_idx"])), non_blocking=True)
+        self.pol_prob[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["pol_prob"])).half(), non_blocking=True)
+        self.has_policy[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_policy"])), non_blocking=True)
+        self.wdl_target[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["wdl_target"])).half(), non_blocking=True)
+        self.soft_wdl[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["soft_wdl"])).half(), non_blocking=True)
+        self.st_wdl[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["z_wdl"])).half(), non_blocking=True)
+        self.mlh[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["mlh"])).half(), non_blocking=True)
+        self.future_board[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["future_board"])), non_blocking=True)
+        self.child_q_idx[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["child_q_idx"])), non_blocking=True)
+        self.child_q_val[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["child_q_val"])).half(), non_blocking=True)
+        self.child_q_wt[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["child_q_wt"])).half(), non_blocking=True)
+        self.has_opp_move[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_opp_move"])), non_blocking=True)
+        self.opp_move_flat[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["opp_move_flat"])), non_blocking=True)
+
+    @torch.no_grad()
+    def add(self, arr: np.ndarray) -> None:
+        n = len(arr)
+        if n == 0:
+            return
+        if n >= self.cap:
+            self._put_slice(0, arr[-self.cap:])
+            self.write_pos = 0
+            self.size = self.cap
+        else:
+            end = self.write_pos + n
+            if end <= self.cap:
+                self._put_slice(self.write_pos, arr)
+            else:
+                first = self.cap - self.write_pos
+                self._put_slice(self.write_pos, arr[:first])
+                self._put_slice(0, arr[first:])
+            self.write_pos = end % self.cap
+            self.size = min(self.cap, self.size + n)
+        self.total_added += n
+
+    def active_window(self) -> int:
+        w = int(self.window_scale * (max(1, self.total_added) ** 0.72))
+        w = max(self.min_window, min(self.cap, w))
+        return min(self.size, w)
+
+    @torch.no_grad()
+    def sample_tensors(self, batch_size: int):
+        w = self.active_window()
+        offsets = torch.randint(0, w, (batch_size,), device="cuda", dtype=torch.int64)
+        idx = (self.write_pos - 1 - offsets) % self.cap
+        return (
+            self.board.index_select(0, idx),
+            self.pol_idx.index_select(0, idx).to(torch.int64),
+            self.pol_prob.index_select(0, idx).float(),
+            self.has_policy.index_select(0, idx).float(),
+            self.wdl_target.index_select(0, idx).float(),
+            self.soft_wdl.index_select(0, idx).float(),
+            self.st_wdl.index_select(0, idx).float(),
+            self.mlh.index_select(0, idx).float(),
+            self.future_board.index_select(0, idx).to(torch.int64),
+            self.child_q_idx.index_select(0, idx).to(torch.int64),
+            self.child_q_val.index_select(0, idx).float(),
+            self.child_q_wt.index_select(0, idx).float(),
+            self.has_opp_move.index_select(0, idx).float(),
+            self.opp_move_flat.index_select(0, idx).to(torch.int64),
+        )
+
+
+@torch.no_grad()
+def calibrate_bn(model: nn.Module, replay: GpuReplayBuffer, unpacker: BitboardUnpacker,
+                 is_nhwc: bool, batches: int = 32, batch_size: int = 1024) -> None:
+    if replay.size < batch_size:
+        return
+    has_bn = any(isinstance(m, nn.BatchNorm2d) for m in model.modules())
+    if not has_bn:
+        return
+    for m in model.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.reset_running_stats()
+            m.momentum = None
+    model.train()
+    for _ in range(batches):
+        b_raw = replay.sample_tensors(batch_size)[0]
+        x = unpacker(b_raw, dtype=torch.bfloat16)
+        if is_nhwc:
+            x = x.to(memory_format=torch.channels_last)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            _ = model.forward_infer(x)
+    model.eval()
+    for m in model.modules():
+        if isinstance(m, nn.BatchNorm2d):
+            m.momentum = 0.1
+
+
+def sync_weights(dst: nn.Module, src: nn.Module) -> None:
+    with torch.no_grad():
+        for pd, ps in zip(dst.parameters(), src.parameters()):
+            pd.data.copy_(ps.data)
+        for bd, bs in zip(dst.buffers(), src.buffers()):
+            bd.data.copy_(bs.data)
+
+
+class FusedInferSyncer:
+    """Bit-exact in-place Conv2d+BatchNorm2d fusion and CUDA-Graph-safe weight syncer for self-play infer_model."""
+    def __init__(self, dst_infer: nn.Module, src_train: nn.Module, is_nhwc: bool):
+        self.fused_pairs: list[tuple[nn.Conv2d, nn.Conv2d, nn.BatchNorm2d]] = []
+        fused_src_param_ids: set[int] = set()
+        fused_dst_param_ids: set[int] = set()
+        fused_src_buf_ids: set[int] = set()
+        fused_dst_buf_ids: set[int] = set()
+
+        def _make_fused_conv(conv_d: nn.Conv2d, conv_s: nn.Conv2d, bn_s: nn.BatchNorm2d) -> nn.Conv2d:
+            nc = nn.Conv2d(
+                conv_d.in_channels, conv_d.out_channels, conv_d.kernel_size,
+                stride=conv_d.stride, padding=conv_d.padding, groups=conv_d.groups, bias=True,
+            ).to(device=conv_d.weight.device, dtype=conv_d.weight.dtype)
+            if is_nhwc:
+                nc = nc.to(memory_format=torch.channels_last)
+            self.fused_pairs.append((nc, conv_s, bn_s))
+            for p in nc.parameters():
+                fused_dst_param_ids.add(id(p))
+            for p in conv_s.parameters():
+                fused_src_param_ids.add(id(p))
+            for p in bn_s.parameters():
+                fused_src_param_ids.add(id(p))
+            for b in bn_s.buffers():
+                fused_src_buf_ids.add(id(b))
+            return nc
+
+        if (hasattr(dst_infer, "stem") and isinstance(dst_infer.stem, nn.Sequential)
+                and len(dst_infer.stem) >= 2 and isinstance(dst_infer.stem[0], nn.Conv2d)
+                and isinstance(dst_infer.stem[1], nn.BatchNorm2d)):
+            dst_infer.stem[0] = _make_fused_conv(dst_infer.stem[0], src_train.stem[0], src_train.stem[1])
+            dst_infer.stem[1] = nn.Identity()
+
+        if hasattr(dst_infer, "convs") and hasattr(src_train, "convs"):
+            for bd, bs in zip(dst_infer.convs, src_train.convs):
+                for cname, bname in (("c1", "n1"), ("c2", "n2"), ("p1", "n1"), ("p3", "n3"), ("c3", "n3"), ("p4", "n4")):
+                    if hasattr(bd, cname) and hasattr(bd, bname):
+                        cd, bnd = getattr(bd, cname), getattr(bd, bname)
+                        cs, bns = getattr(bs, cname), getattr(bs, bname)
+                        if isinstance(cd, nn.Conv2d) and isinstance(bnd, nn.BatchNorm2d):
+                            setattr(bd, cname, _make_fused_conv(cd, cs, bns))
+                            setattr(bd, bname, nn.Identity())
+
+        dst_params = {n: p for n, p in dst_infer.named_parameters() if id(p) not in fused_dst_param_ids}
+        src_params = {n: p for n, p in src_train.named_parameters() if id(p) not in fused_src_param_ids}
+        assert set(dst_params.keys()) == set(src_params.keys()), (
+            f"FusedInferSyncer param mismatch: {set(dst_params.keys()) ^ set(src_params.keys())}"
+        )
+        self.direct_params = [(dst_params[n], src_params[n]) for n in dst_params]
+
+        dst_bufs = {n: b for n, b in dst_infer.named_buffers() if id(b) not in fused_dst_buf_ids}
+        src_bufs = {n: b for n, b in src_train.named_buffers() if id(b) not in fused_src_buf_ids}
+        assert set(dst_bufs.keys()) == set(src_bufs.keys()), (
+            f"FusedInferSyncer buffer mismatch: {set(dst_bufs.keys()) ^ set(src_bufs.keys())}"
+        )
+        self.direct_bufs = [(dst_bufs[n], src_bufs[n]) for n in dst_bufs]
+        self.sync()
+
+    @torch.no_grad()
+    def sync(self) -> None:
+        for dst_c, src_c, src_bn in self.fused_pairs:
+            w = src_c.weight.detach().float()
+            mean = src_bn.running_mean.float()
+            var = src_bn.running_var.float()
+            gamma = src_bn.weight.detach().float()
+            beta = src_bn.bias.detach().float()
+            scale = gamma / torch.sqrt(var + src_bn.eps)
+            dst_c.weight.data.copy_((w * scale.view(-1, 1, 1, 1)).to(dst_c.weight.dtype))
+            dst_c.bias.data.copy_((beta - mean * scale).to(dst_c.bias.dtype))
+        for pd, ps in self.direct_params:
+            pd.data.copy_(ps.data)
+        for bd, bs in self.direct_bufs:
+            bd.data.copy_(bs.data)
+
+
+class FastEmaUpdater:
+    """Single-kernel _foreach_lerp_ EMA updater (zero Python loop overhead)."""
+    def __init__(self, ema: nn.Module, src: nn.Module):
+        self.ema_p = [p.data for p in ema.parameters()]
+        self.src_p = [p.data for p in src.parameters()]
+        self.ema_fb = [b.data for b in ema.buffers() if b.is_floating_point()]
+        self.src_fb = [b.data for b in src.buffers() if b.is_floating_point()]
+        self.ema_ib = [b.data for b in ema.buffers() if not b.is_floating_point()]
+        self.src_ib = [b.data for b in src.buffers() if not b.is_floating_point()]
+
+    @torch.no_grad()
+    def update(self, decay: float) -> None:
+        w = 1.0 - decay
+        torch._foreach_lerp_(self.ema_p, self.src_p, w)
+        if self.ema_fb:
+            torch._foreach_lerp_(self.ema_fb, self.src_fb, w)
+        for bd, bs in zip(self.ema_ib, self.src_ib):
+            bd.copy_(bs)
+
+
+def get_curriculum_stage(frac: float, args) -> tuple:
+    """Returns (p_end, p_mid, p_open, p_start, max_plies, resign_thresh, q_blend, n_fast, n_full, p_full, temp_plies, td_lambda)."""
+    if args.no_curriculum:
+        return (0.0, 0.0, 0.35, 0.65, 240, 2.0,
+                args.q_blend, args.n_fast, args.n_full, args.p_full, 12, args.td_lambda)
+
+    if args.schedule == "v9":
+        # High-volume fresh chess + zero synthetic mid chaos after 8.4m + late N=96 tactical polish!
+        if frac < 0.05:
+            return (0.45, 0.20, 0.20, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.14:
+            return (0.15, 0.10, 0.50, 0.25, 180, 2.0, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.42:
+            return (0.05, 0.00, 0.72, 0.23, 230, 2.0, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.65:
+            return (0.05, 0.00, 0.73, 0.22, 260, 2.0, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.84:
+            return (0.05, 0.00, 0.73, 0.22, 260, 2.0, 0.35, 64, 64, args.p_full, 5, args.td_lambda)
+        else:
+            return (0.05, 0.00, 0.73, 0.22, 260, 2.0, 0.35, 96, 96, args.p_full, 4, args.td_lambda)
+
+    if args.schedule == "v8":
+        # Ultra-high-volume Gumbel schedule (N: 12 -> 16 -> 24 -> 32 -> 48 -> ~2x more games/hr!)
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 12, 12, args.p_full, 10, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, 2.0, 0.42, 16, 16, args.p_full, 8, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.07, 0.63, 0.25, 230, 2.0, 0.38, 24, 24, args.p_full, 6, args.td_lambda)
+        elif frac < 0.72:
+            return (0.04, 0.06, 0.68, 0.22, 260, 2.0, 0.36, 32, 32, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, 2.0, 0.35, 48, 48, args.p_full, 4, args.td_lambda)
+
+    if args.schedule == "v10_pcr":
+        # Gentle KataGo Gumbel PCR: ~same avg sims/move as v7 (34..55), 2x deeper N=64..128 policy targets!
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, 1.0, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 12, 40, 0.45, 10, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 14, 64, 0.40, 8, args.td_lambda)
+        elif frac < 0.72:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 16, 96, 0.38, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 16, 128, 0.35, 6, args.td_lambda)
+
+    if args.schedule == "v7":
+        # High-volume fresh-game schedule (N: 16 -> 24 -> 32 -> 48 -> 64 -> ~50% more unique games/hr!)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.72:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+
+    if args.schedule == "v6":
+        # Convergent high-sim schedule: hits N=96 at frac=0.60 (t=36m) BEFORE LR cooldown at frac=0.78!
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 24, 24, args.p_full, 14, 1.0)
+        elif frac < 0.14:
+            return (0.15, 0.18, 0.42, 0.25, 180, 2.0, 0.42, 32, 32, args.p_full, 12, 1.0)
+        elif frac < 0.36:
+            return (0.05, 0.07, 0.63, 0.25, 230, 2.0, 0.38, 48, 48, args.p_full, 10, args.td_lambda)
+        elif frac < 0.60:
+            return (0.03, 0.05, 0.70, 0.22, 260, 2.0, 0.36, 64, 64, args.p_full, 8, args.td_lambda)
+        else:
+            return (0.02, 0.04, 0.72, 0.22, 260, 2.0, 0.35, 96, 96, args.p_full, 8, args.td_lambda)
+
+    if args.schedule == "pcr1":
+        # Asymmetric KataGo Gumbel PCR: fast zero-noise moves + deep N=128..256 full-search policy targets!
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 24, 24, 1.0, 14, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, 2.0, 0.42, 16, 64, 0.40, 12, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.07, 0.63, 0.25, 230, 2.0, 0.38, 16, 128, 0.35, 10, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.05, 0.70, 0.22, 260, 2.0, 0.36, 16, 192, 0.30, 8, args.td_lambda)
+        else:
+            return (0.02, 0.04, 0.72, 0.22, 260, 2.0, 0.35, 16, 256, 0.28, 8, args.td_lambda)
+
+    if args.schedule == "v5":
+        # High-sim turbo schedule (N: 24 -> 40 -> 64 -> 80 -> 112, 72% diverse UHO, bootstrapped TD(lambda)!)
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 24, 24, args.p_full, 14, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, 2.0, 0.42, 40, 40, args.p_full, 12, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.07, 0.63, 0.25, 230, 2.0, 0.38, 64, 64, args.p_full, 10, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.05, 0.70, 0.22, 260, 2.0, 0.36, 80, 80, args.p_full, 8, args.td_lambda)
+        else:
+            return (0.02, 0.04, 0.72, 0.22, 260, 2.0, 0.35, 112, 112, args.p_full, 8, args.td_lambda)
+
+    if args.schedule == "v4":
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 24, 24, args.p_full, 14, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, 2.0, 0.42, 32, 32, args.p_full, 12, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.07, 0.63, 0.25, 230, 2.0, 0.38, 48, 48, args.p_full, 10, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.05, 0.70, 0.22, 260, 2.0, 0.36, 64, 64, args.p_full, 8, args.td_lambda)
+        else:
+            return (0.02, 0.04, 0.72, 0.22, 260, 2.0, 0.35, 96, 96, args.p_full, 8, args.td_lambda)
+
+    if args.schedule == "v3":
+        if frac < 0.15:
+            nf, nF = 24, 24
+        elif frac < 0.45:
+            nf, nF = 40, 40
+        else:
+            nf, nF = 64, 64
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.50, nf, nF, args.p_full, 16, args.td_lambda)
+        elif frac < 0.15:
+            return (0.18, 0.20, 0.31, 0.31, 180, 2.0, 0.46, nf, nF, args.p_full, 16, args.td_lambda)
+        elif frac < 0.45:
+            return (0.06, 0.08, 0.43, 0.43, 230, 2.0, 0.40, nf, nF, args.p_full, 16, args.td_lambda)
+        else:
+            return (0.03, 0.05, 0.46, 0.46, 260, 2.0, 0.32, nf, nF, args.p_full, 16, args.td_lambda)
+
+    if args.schedule == "v2":
+        if frac < 0.13:
+            nf, nF = 24, 24
+        elif frac < 0.43:
+            nf, nF = 48, 48
+        else:
+            nf, nF = 80, 80
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.50, nf, nF, args.p_full, 16, args.td_lambda)
+        elif frac < 0.13:
+            return (0.18, 0.20, 0.31, 0.31, 180, 0.96, 0.46, nf, nF, args.p_full, 16, args.td_lambda)
+        elif frac < 0.43:
+            return (0.06, 0.08, 0.43, 0.43, 230, 0.96, 0.40, nf, nF, args.p_full, 16, args.td_lambda)
+        else:
+            return (0.03, 0.05, 0.46, 0.46, 260, 0.96, 0.30, nf, nF, args.p_full, 16, args.td_lambda)
+
+    if args.dynamic_sims:
+        if frac < 0.17:
+            nf, nF = 24, 24
+        elif frac < 0.50:
+            nf, nF = 40, 40
+        else:
+            nf, nF = 64, 64
+    else:
+        nf, nF = args.n_fast, args.n_full
+
+    if frac < 0.06:
+        return (0.50, 0.25, 0.12, 0.13, 120, 2.0, 0.50, nf, nF, args.p_full, 16, args.td_lambda)
+    elif frac < 0.17:
+        return (0.20, 0.20, 0.30, 0.30, 180, 2.0, 0.48, nf, nF, args.p_full, 16, args.td_lambda)
+    elif frac < 0.50:
+        return (0.06, 0.10, 0.42, 0.42, 230, 2.0, 0.42, nf, nF, args.p_full, 16, args.td_lambda)
+    else:
+        return (0.03, 0.05, 0.46, 0.46, 260, 2.0, 0.35, nf, nF, args.p_full, 16, args.td_lambda)
+
+
+def compute_loss(
+    out: dict,
+    pol_idx: torch.Tensor,
+    pol_prob: torch.Tensor,
+    has_policy: torch.Tensor,
+    wdl_target: torch.Tensor,
+    soft_wdl: torch.Tensor,
+    st_wdl: torch.Tensor,
+    mlh_target: torch.Tensor,
+    fut_target: torch.Tensor,
+    cq_idx: torch.Tensor,
+    cq_val: torch.Tensor,
+    cq_wt: torch.Tensor,
+    tac_target: torch.Tensor | None = None,
+    has_opp: torch.Tensor | None = None,
+    opp_target: torch.Tensor | None = None,
+    use_aux: bool = True,
+    surprise_alpha: float = 0.0,
+    wdl_weight: float = 1.5,
+):
+    # 1. Policy soft cross-entropy
+    log_p = F.log_softmax(out["pol"].float(), dim=-1)
+    gathered_lp = log_p.gather(1, pol_idx)
+    ce_per = -(pol_prob * gathered_lp).sum(dim=-1)
+
+    if surprise_alpha > 0.0:
+        with torch.no_grad():
+            ent_tgt = -(pol_prob * (pol_prob.clamp_min(1e-7)).log()).sum(dim=-1)
+            kl = (ce_per.detach() - ent_tgt).clamp_min(0.0)
+            kl_mean = kl.mean().clamp_min(1e-4)
+            sw = (1.0 - surprise_alpha) + surprise_alpha * (kl / kl_mean).clamp(0.25, 3.0)
+    else:
+        sw = None
+
+    pol_w = has_policy if sw is None else (has_policy * sw)
+    pol_denom = pol_w.sum().clamp_min(1.0)
+    loss_pol = (ce_per * pol_w).sum() / pol_denom
+
+    # 2. Main WDL cross-entropy
+    log_w = F.log_softmax(out["wdl"].float(), dim=-1)
+    wdl_per = -(wdl_target * log_w).sum(dim=-1)
+    loss_wdl = wdl_per.mean() if sw is None else ((wdl_per * sw).sum() / sw.sum().clamp_min(1.0))
+
+    # 3. MLH Huber loss
+    loss_mlh = F.smooth_l1_loss(out["mlh"].float(), mlh_target, beta=0.1)
+
+    total = loss_pol + wdl_weight * loss_wdl + 0.20 * loss_mlh
+    loss_qaux = torch.zeros((), device=total.device)
+    loss_fut = torch.zeros((), device=total.device)
+    loss_cq = torch.zeros((), device=total.device)
+    loss_tac = torch.zeros((), device=total.device)
+
+    if use_aux:
+        log_qa = F.log_softmax(out["q_aux"].float(), dim=-1)
+        loss_qaux = -(soft_wdl * log_qa).sum(dim=-1).mean()
+        loss_fut = F.cross_entropy(out["fut"].float().reshape(-1, 13), fut_target.reshape(-1))
+        pred_cq = out["child_q"].float().gather(1, cq_idx)
+        cq_err = F.smooth_l1_loss(pred_cq, cq_val, reduction="none", beta=0.1)
+        wt_sum = cq_wt.sum().clamp_min(1.0)
+        loss_cq = (cq_err * cq_wt).sum() / wt_sum
+        total = total + 0.35 * loss_qaux + 0.30 * loss_fut + 0.45 * loss_cq
+
+        if tac_target is not None and "tac" in out:
+            loss_tac = F.binary_cross_entropy_with_logits(out["tac"].float(), tac_target)
+            total = total + 0.25 * loss_tac
+
+        if opp_target is not None and has_opp is not None and "opp_pol" in out:
+            opp_ce = F.cross_entropy(out["opp_pol"].float(), opp_target, reduction="none")
+            loss_opp = (opp_ce * has_opp).sum() / has_opp.sum().clamp_min(1.0)
+            total = total + 0.15 * loss_opp
+
+        if "st_val" in out:
+            log_st = F.log_softmax(out["st_val"].float(), dim=-1)
+            loss_st = -(st_wdl * log_st).sum(dim=-1).mean()
+            total = total + 0.50 * loss_st
+
+        if "err" in out:
+            with torch.no_grad():
+                wp = F.softmax(out["wdl"].float(), dim=-1)
+                q_pred = wp[:, 0] - wp[:, 2]
+                q_tgt = wdl_target[:, 0] - wdl_target[:, 2]
+                err_tgt = (q_pred - q_tgt).pow(2).clamp(0.0, 2.0)
+            loss_err = F.smooth_l1_loss(out["err"].float(), err_tgt, beta=0.1)
+            total = total + 0.25 * loss_err
+
+    return total, torch.stack([
+        total.detach(), loss_pol.detach(), loss_wdl.detach(), loss_mlh.detach(),
+        loss_qaux.detach(), loss_fut.detach(), loss_cq.detach(), loss_tac.detach(),
+    ])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run-dir", type=str, required=True)
+    ap.add_argument("--duration", type=float, default=3600.0, help="Strict wall-clock seconds")
+    ap.add_argument("--arch", type=str, default="hybrid_6c2a_128")
+    ap.add_argument("--in-c", type=int, default=34, choices=[34, 53])
+    ap.add_argument("--tac-aux", action="store_true", help="Predict 16 rules-only tactical planes as aux head (0ms eval cost)")
+    ap.add_argument("--opp-aux", action="store_true", help="Predict opponent reply move on ply t+1 as aux head (0ms eval cost)")
+    ap.add_argument("--err-head", action="store_true", help="Train self-supervised value error head eval.e for uncertainty_weighting + F4b")
+    ap.add_argument("--st-val-aux", action="store_true", help="Train KataGo +10-ply short-term tactical WDL aux head (0ms eval cost)")
+    ap.add_argument("--play-noise", type=float, default=1.0, help="Gumbel play-noise weight after temp_plies (1.0=standard, 0.2=clean GM play)")
+    ap.add_argument("--fp16-infer", action="store_true", help="Use FP16 for self-play inference shadow model")
+    ap.add_argument("--fp8-infer", action="store_true", help="Use Blackwell FP8 (torch._scaled_mm) for self-play inference Linear layers")
+    ap.add_argument("--max-autotune", action="store_true", help="Use Conv-BN fusion + torch.compile(mode='max-autotune') for +20% self-play inference speed")
+    ap.add_argument("--grow-arch", type=str, default="", help="Comma-separated target arch(s) for exact Net2WiderNet mid-run width growth (e.g. hybrid_6c2a_160)")
+    ap.add_argument("--grow-frac", type=str, default="0.33", help="Comma-separated wall-time fractions to trigger each --grow-arch stage")
+    ap.add_argument("--grow-lr-scale", type=float, default=0.90, help="LR multiplier applied per growth stage")
+    ap.add_argument("--grow-init-std", type=float, default=0.02, help="Init std for newly added Net2WiderNet channels")
+    ap.add_argument("--cd-start", type=float, default=0.0, help="Cosine LR cooldown start fraction (0=auto: 0.78 for v6 else 0.75)")
+    ap.add_argument("--mode", type=int, default=1, help="0=PUCT+PCR, 1=Gumbel")
+    ap.add_argument("--num-games", type=int, default=1536, help="Total concurrent games across 2 ping-pong banks")
+    ap.add_argument("--threads", type=int, default=24)
+    ap.add_argument("--n-fast", type=int, default=24)
+    ap.add_argument("--n-full", type=int, default=24)
+    ap.add_argument("--p-full", type=float, default=1.0)
+    ap.add_argument("--gumbel-m", type=int, default=12)
+    ap.add_argument("--gumbel-c-scale", type=float, default=0.50, help="Gumbel sigma scale (0.5 matches Danihelka [0,1] for q in [-1,1])")
+    ap.add_argument("--sp-cpuct", type=float, default=1.50, help="Self-play internal PUCT c_puct")
+    ap.add_argument("--sp-resign-frac", type=float, default=0.0, help="Wall-time frac to enable calibrated resign (0=disabled)")
+    ap.add_argument("--sp-resign-thresh", type=float, default=0.95, help="Resign |Q| threshold when enabled")
+    ap.add_argument("--sp-resign-disable-p", type=float, default=0.20, help="Fraction of games with resign disabled for calibration")
+    ap.add_argument("--q-blend", type=float, default=0.38)
+    ap.add_argument("--wdl-weight", type=float, default=1.5)
+    ap.add_argument("--td-lambda", type=float, default=0.90, help="TD(lambda) decay (1.0=pure MC)")
+    ap.add_argument("--surprise-weight", type=float, default=0.0, help="KataGo policy surprise weight alpha")
+    ap.add_argument("--batch-size", type=int, default=1024)
+    ap.add_argument("--sample-reuse", type=float, default=3.0)
+    ap.add_argument("--replay-cap", type=int, default=1_500_000)
+    ap.add_argument("--window-scale", type=float, default=12.0, help="KataGo growing window coefficient")
+    ap.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
+    ap.add_argument("--lr-muon", type=float, default=0.015)
+    ap.add_argument("--lr-adam", type=float, default=1.5e-3)
+    ap.add_argument("--ema-decay", type=float, default=0.995)
+    ap.add_argument("--no-swa-reset", action="store_true")
+    ap.add_argument("--no-aux", action="store_true")
+    ap.add_argument("--no-curriculum", action="store_true")
+    ap.add_argument("--dynamic-sims", action="store_true")
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10_pcr", "pcr1"])
+    ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--save-every", type=float, default=900.0)
+    args = ap.parse_args()
+
+    t_start = time.perf_counter()
+    run_dir = Path(args.run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    # 1. Build models
+    is_nhwc = args.arch.startswith("hybrid")
+    model = build_model(args.arch, in_c=args.in_c, use_tac_aux=args.tac_aux, use_opp_aux=args.opp_aux,
+                        use_err_head=args.err_head, use_st_val=args.st_val_aux).cuda()
+    if is_nhwc:
+        model = model.to(memory_format=torch.channels_last)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"[INIT] arch={args.arch} in_c={args.in_c} tac_aux={args.tac_aux} params={n_params/1e6:.2f}M "
+          f"mode={'Gumbel' if args.mode else 'PUCT'} opt={args.opt} dur={args.duration:.0f}s "
+          f"games={args.num_games} (2x{args.num_games//2}) td_lam={args.td_lambda} reuse={args.sample_reuse} sched={args.schedule}",
+          flush=True)
+
+    infer_dtype = torch.float16 if (args.fp16_infer and not args.fp8_infer) else torch.bfloat16
+    unpacker = BitboardUnpacker(in_c=args.in_c).cuda()
+    arange_legal = torch.arange(MAX_LEGAL, device="cuda", dtype=torch.int64).unsqueeze(0)
+
+    class FusedInfer(nn.Module):
+        def __init__(self, unp, core, nhwc, dt):
+            super().__init__()
+            self.unp = unp
+            self.core = core
+            self.nhwc = nhwc
+            self.dt = dt
+
+        def forward(self, b_u8, leg_u16, leg_cnt_u16):
+            x = self.unp(b_u8, dtype=self.dt)
+            if self.nhwc:
+                x = x.to(memory_format=torch.channels_last)
+            pol_1858, wdl_logits, _ = self.core.forward_infer(x)
+            li = leg_u16.to(torch.int64)
+            lc = leg_cnt_u16.to(torch.int64).unsqueeze(1)
+            leg_logits = pol_1858.float().gather(1, li)
+            leg_logits = leg_logits.masked_fill(arange_legal >= lc, -1e9)
+            leg_probs = F.softmax(leg_logits, dim=-1)
+            wdl_probs = F.softmax(wdl_logits.float(), dim=-1)
+            return leg_probs, wdl_probs
+
+    def build_runtime(cur_model: nn.Module, cur_ema: nn.Module, lr_mult: float = 1.0):
+        im = copy.deepcopy(cur_model).to(infer_dtype).eval()
+        if is_nhwc:
+            im = im.to(memory_format=torch.channels_last)
+        fused_syncer = None
+        if args.fp8_infer:
+            n_fp8 = convert_to_fp8_infer(im, out_dtype=infer_dtype)
+            print(f"[FP8] Converted {n_fp8} trunk Linear layers to Blackwell FP8 (_scaled_mm)", flush=True)
+        elif args.max_autotune:
+            fused_syncer = FusedInferSyncer(im, cur_model, is_nhwc)
+            print(f"[FUSE] Fused {len(fused_syncer.fused_pairs)} Conv+BN pairs for max-autotune self-play infer", flush=True)
+        eu = FastEmaUpdater(cur_ema, cur_model)
+        tc = torch.compile(cur_model.forward_train)
+        fim = FusedInfer(unpacker, im, is_nhwc, infer_dtype).eval()
+        ic = torch.compile(fim, mode=("max-autotune" if args.max_autotune else "reduce-overhead"))
+        if args.opt == "muon":
+            o = MuonAdamW(cur_model, lr_muon=args.lr_muon * lr_mult, lr_adam=args.lr_adam * lr_mult, weight_decay=1e-4)
+        else:
+            o = torch.optim.AdamW(cur_model.parameters(), lr=args.lr_adam * lr_mult, betas=(0.9, 0.98), weight_decay=1e-4, fused=True)
+        return im, fused_syncer, eu, tc, fim, ic, o
+
+    ema_model = copy.deepcopy(model).eval()
+    infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt = build_runtime(
+        model, ema_model, lr_mult=1.0
+    )
+
+    grow_stages = []
+    if args.grow_arch.strip():
+        g_archs = [a.strip() for a in args.grow_arch.split(",") if a.strip()]
+        g_fracs = [float(f.strip()) for f in args.grow_frac.split(",") if f.strip()]
+        assert len(g_archs) == len(g_fracs), f"--grow-arch ({len(g_archs)}) and --grow-frac ({len(g_fracs)}) must match"
+        grow_stages = list(zip(g_fracs, g_archs))
+        print(f"[GROW] Scheduled exact Net2WiderNet stages: {grow_stages} (lr_scale={args.grow_lr_scale}, std={args.grow_init_std})", flush=True)
+    next_grow_idx = 0
+    grow_lr_mult = 1.0
+    grow_step_start = -10000
+
+    def set_lr(scale: float):
+        if args.opt == "muon":
+            opt.set_lr_scale(scale)
+        else:
+            for pg in opt.param_groups:
+                pg["lr"] = args.lr_adam * grow_lr_mult * scale
+
+    # Auto-decompress .fen.gz if plain .fen is not yet extracted
+    if args.fens:
+        fen_p = Path(args.fens)
+        if not fen_p.exists() and Path(str(fen_p) + ".gz").exists():
+            gz_p = Path(str(fen_p) + ".gz")
+            print(f"[FENS] Decompressing {gz_p} -> {fen_p}...", flush=True)
+            with gzip.open(gz_p, "rb") as f_in, open(fen_p, "wb") as f_out:
+                shutil.copyfileobj(f_in, f_out)
+        elif fen_p.suffix == ".gz" and fen_p.exists():
+            plain_p = fen_p.with_suffix("")
+            if not plain_p.exists():
+                print(f"[FENS] Decompressing {fen_p} -> {plain_p}...", flush=True)
+                with gzip.open(fen_p, "rb") as f_in, open(plain_p, "wb") as f_out:
+                    shutil.copyfileobj(f_in, f_out)
+            args.fens = str(plain_p)
+
+    # 2. Init 2-Bank Ping-Pong C++ Self-Play Engines
+    lib = load_lib()
+    G_bank = max(64, args.num_games // 2)
+    engs = []
+    cur_stage = get_curriculum_stage(0.0, args)
+    for b_idx in range(2):
+        sp_cfg = SelfPlayConfig(
+            mode=args.mode,
+            n_fast=args.n_fast,
+            n_full=args.n_full,
+            p_full=args.p_full,
+            cpuct=args.sp_cpuct,
+            cpuct_root=max(1.80, args.sp_cpuct),
+            fpu_red=0.25,
+            fpu_red_root=0.10,
+            dir_alpha=0.30,
+            dir_eps=0.25,
+            forced_k=2.0,
+            p6_blunder_tau=0.15,
+            gumbel_m=args.gumbel_m,
+            gumbel_c_visit=50.0,
+            gumbel_c_scale=args.gumbel_c_scale,
+            soft_beta=3.0,
+            deblunder_tau=0.18,
+            q_blend=args.q_blend,
+            td_lambda=args.td_lambda,
+            temp_open=1.0,
+            temp_plies=14,
+            temp_late=args.play_noise if args.mode == 1 else 0.15,
+            resign_thresh=2.0,
+            resign_plies=5,
+            resign_disable_p=args.sp_resign_disable_p,
+            max_plies=140,
+            detect_mate_in_1=1,
+            tree_reuse=1,
+            compute_leaf_tac=1 if args.in_c == 53 else 0,
+            num_threads=args.threads,
+            seed=args.seed + b_idx * 1_000_003,
+        )
+        e = lib.sp_create(G_bank, ctypes.byref(sp_cfg))
+        if args.fens and Path(args.fens).exists():
+            counts = (ctypes.c_int * 3)()
+            lib.sp_load_fens(e, args.fens.encode(), counts)
+            if b_idx == 0:
+                print(f"[FENS] loaded end={counts[0]} mid={counts[1]} open={counts[2]}", flush=True)
+        lib.sp_set_curriculum(e, *cur_stage)
+        lib.sp_reset_all_games(e)
+        engs.append(e)
+
+    # 3. Pre-allocate 2-slot ping-pong pinned host & GPU wave buffers + dedicated CUDA stream
+    sp_stream = torch.cuda.Stream()
+    sp_events = [torch.cuda.Event(), torch.cuda.Event()]
+    h_boards = [torch.empty((G_bank, PACKED_BYTES), dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+    h_legal_idx = [torch.empty((G_bank, MAX_LEGAL), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+    h_legal_cnt = [torch.empty((G_bank,), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+    h_game_ids = [torch.empty((G_bank,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
+    h_legal_probs = [torch.empty((G_bank, MAX_LEGAL), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+    h_wdl = [torch.empty((G_bank, 3), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+
+    d_boards = [torch.empty((G_bank, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
+    d_legal_idx = [torch.empty((G_bank, MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
+    d_legal_cnt = [torch.empty((G_bank,), dtype=torch.uint16, device="cuda") for _ in range(2)]
+
+    pop_buf = np.empty(65536, dtype=SAMPLE_DTYPE)
+    replay = GpuReplayBuffer(capacity=args.replay_cap, min_window=32_768, window_scale=args.window_scale)
+
+    # Warmup fused inference CUDA graph on sp_stream
+    with torch.cuda.stream(sp_stream), torch.no_grad():
+        for s in range(2):
+            d_boards[s].zero_()
+            d_legal_idx[s].zero_()
+            d_legal_cnt[s].fill_(1)
+        for _ in range(5):
+            _ = infer_compiled(d_boards[0], d_legal_idx[0], d_legal_cnt[0])
+        sp_stream.synchronize()
+    print(f"[WARMUP] 2-bank async CUDA-Graph + VRAM Replay ({args.replay_cap//1000}k) ready at t={time.perf_counter()-t_start:.1f}s", flush=True)
+
+    def launch_sp_gpu(slot: int, B: int):
+        if B < G_bank:
+            h_boards[slot][B:G_bank] = h_boards[slot][0]
+            h_legal_idx[slot][B:G_bank] = h_legal_idx[slot][0]
+            h_legal_cnt[slot][B:G_bank] = h_legal_cnt[slot][0]
+        with torch.cuda.stream(sp_stream), torch.no_grad():
+            d_boards[slot].copy_(h_boards[slot], non_blocking=True)
+            d_legal_idx[slot].copy_(h_legal_idx[slot], non_blocking=True)
+            d_legal_cnt[slot].copy_(h_legal_cnt[slot], non_blocking=True)
+            lp, wp = infer_compiled(d_boards[slot], d_legal_idx[slot], d_legal_cnt[slot])
+            h_legal_probs[slot][:B].copy_(lp[:B], non_blocking=True)
+            h_wdl[slot][:B].copy_(wp[:B], non_blocking=True)
+            sp_events[slot].record(sp_stream)
+
+    grad_steps = 0
+    pending_new_samples = 0.0
+    last_log_t = t_start
+    last_save_t = t_start
+    last_sync_step = 0
+    swa_reset_done = args.no_swa_reset
+    t_sp_acc = 0.0
+    t_tr_acc = 0.0
+    loss_acc_gpu = torch.zeros(8, device="cuda", dtype=torch.float32)
+    loss_cnt = 0
+    metrics_log = []
+
+    def get_combined_stats():
+        tot = SelfPlayStats()
+        for e in engs:
+            s = SelfPlayStats()
+            lib.sp_get_stats(e, ctypes.byref(s))
+            tot.total_evals += s.total_evals
+            tot.total_moves += s.total_moves
+            tot.total_games += s.total_games
+            tot.games_win += s.games_win
+            tot.games_draw += s.games_draw
+            tot.games_resign += s.games_resign
+            tot.games_maxply += s.games_maxply
+            tot.games_mate += s.games_mate
+            tot.total_plies += s.total_plies
+            tot.full_moves += s.full_moves
+            tot.samples_pushed += s.samples_pushed
+            tot.samples_dropped += s.samples_dropped
+        return tot
+
+    try:
+        while True:
+            now = time.perf_counter()
+            elapsed = now - t_start
+            if elapsed >= args.duration - 15.0:
+                break
+            frac = min(1.0, elapsed / args.duration)
+
+            new_stage = get_curriculum_stage(frac, args)
+            if new_stage != cur_stage:
+                cur_stage = new_stage
+                for e in engs:
+                    lib.sp_set_curriculum(e, *cur_stage)
+
+            # ---- Exact Function-Preserving Net2WiderNet Mid-Run Width Growth ----
+            if next_grow_idx < len(grow_stages) and frac >= grow_stages[next_grow_idx][0]:
+                tg0 = time.perf_counter()
+                target_arch = grow_stages[next_grow_idx][1]
+                next_grow_idx += 1
+                old_arch = args.arch
+                new_model = build_model(
+                    target_arch, in_c=args.in_c, use_tac_aux=args.tac_aux, use_opp_aux=args.opp_aux,
+                    use_err_head=args.err_head, use_st_val=args.st_val_aux,
+                ).cuda()
+                if is_nhwc:
+                    new_model = new_model.to(memory_format=torch.channels_last)
+                widen_hybrid_model(model, new_model, init_std=args.grow_init_std)
+                new_ema = copy.deepcopy(new_model).eval()
+                widen_hybrid_model(ema_model, new_ema, init_std=0.0)
+
+                torch.cuda.synchronize()
+                del model, ema_model, infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt
+                torch._dynamo.reset()
+                torch.cuda.empty_cache()
+
+                model, ema_model = new_model, new_ema
+                args.arch = target_arch
+                grow_lr_mult *= args.grow_lr_scale
+                grow_step_start = grad_steps
+                infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt = build_runtime(
+                    model, ema_model, lr_mult=grow_lr_mult
+                )
+                with torch.cuda.stream(sp_stream), torch.no_grad():
+                    for _ in range(5):
+                        _ = infer_compiled(d_boards[0], d_legal_idx[0], d_legal_cnt[0])
+                    sp_stream.synchronize()
+                for e in engs:
+                    lib.sp_clear_cache(e)
+                n_new_p = sum(p.numel() for p in model.parameters())
+                print(
+                    f"[GROW] Widened {old_arch} -> {target_arch} ({n_new_p/1e6:.2f}M) at t={elapsed:.1f}s "
+                    f"step={grad_steps} in {time.perf_counter()-tg0:.1f}s (replay={replay.size//1000}k preserved!)",
+                    flush=True,
+                )
+
+            # ---- A. 2-Bank Ping-Pong Async Self-Play Burst (16 half-waves = ~12k evals) ----
+            t0 = time.perf_counter()
+            # Prime bank 0
+            B_prev = lib.sp_step_select(
+                engs[0], h_boards[0].data_ptr(), h_legal_idx[0].data_ptr(),
+                h_legal_cnt[0].data_ptr(), h_game_ids[0].data_ptr(),
+            )
+            if B_prev > 0:
+                launch_sp_gpu(0, B_prev)
+            prev_slot = 0
+
+            for w_idx in range(1, 16):
+                cur_slot = w_idx & 1
+                # CPU selects leaves for cur_slot WHILE GPU evaluates prev_slot!
+                B_cur = lib.sp_step_select(
+                    engs[cur_slot], h_boards[cur_slot].data_ptr(), h_legal_idx[cur_slot].data_ptr(),
+                    h_legal_cnt[cur_slot].data_ptr(), h_game_ids[cur_slot].data_ptr(),
+                )
+                # Wait for prev_slot GPU eval, then immediately launch cur_slot on GPU!
+                if B_prev > 0:
+                    sp_events[prev_slot].synchronize()
+                if B_cur > 0:
+                    launch_sp_gpu(cur_slot, B_cur)
+                # CPU backprops prev_slot WHILE GPU evaluates cur_slot!
+                if B_prev > 0:
+                    lib.sp_step_backprop(
+                        engs[prev_slot], B_prev, h_game_ids[prev_slot].data_ptr(),
+                        h_legal_probs[prev_slot].data_ptr(), h_wdl[prev_slot].data_ptr(),
+                    )
+                prev_slot = cur_slot
+                B_prev = B_cur
+
+            # Drain final in-flight bank
+            if B_prev > 0:
+                sp_events[prev_slot].synchronize()
+                lib.sp_step_backprop(
+                    engs[prev_slot], B_prev, h_game_ids[prev_slot].data_ptr(),
+                    h_legal_probs[prev_slot].data_ptr(), h_wdl[prev_slot].data_ptr(),
+                )
+            t_sp_acc += time.perf_counter() - t0
+
+            # Drain completed samples from BOTH banks into GPU VRAM replay buffer
+            for e in engs:
+                while True:
+                    n_pop = lib.sp_pop_samples(e, pop_buf.ctypes.data, len(pop_buf))
+                    if n_pop == 0:
+                        break
+                    replay.add(pop_buf[:n_pop])
+                    pending_new_samples += n_pop
+
+            # ---- B. Zero-Stall GPU Training Steps ----
+            if replay.size >= 4096 and pending_new_samples * args.sample_reuse >= args.batch_size:
+                t1 = time.perf_counter()
+                n_steps = min(48, int((pending_new_samples * args.sample_reuse) // args.batch_size))
+                pending_new_samples -= (n_steps * args.batch_size) / args.sample_reuse
+
+                model.train()
+                cd_start = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
+                for _ in range(n_steps):
+                    if grad_steps < 200:
+                        lr_s = (grad_steps + 1) / 200.0
+                    elif frac < cd_start:
+                        lr_s = 1.0
+                    else:
+                        cd = min(1.0, (frac - cd_start) / (1.0 - cd_start))
+                        lr_s = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * cd))
+                    if grad_steps - grow_step_start < 150:
+                        g_warm = 0.15 + 0.85 * ((grad_steps - grow_step_start + 1) / 150.0)
+                        lr_s *= g_warm
+                    set_lr(lr_s)
+
+                    (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
+                     mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t) = replay.sample_tensors(args.batch_size)
+                    x_in = unpacker(b_raw, dtype=torch.bfloat16)
+                    if is_nhwc:
+                        x_in = x_in.to(memory_format=torch.channels_last)
+                    tac_t = unpacker.extract_tactical_targets(b_raw) if (args.tac_aux and not args.no_aux) else None
+
+                    opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        out = train_compiled(x_in)
+                    loss, lvec = compute_loss(
+                        out, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
+                        mlh_t, fut_t, cq_idx, cq_val, cq_wt,
+                        tac_target=tac_t, has_opp=has_opp, opp_target=opp_t,
+                        use_aux=(not args.no_aux),
+                        surprise_alpha=args.surprise_weight,
+                        wdl_weight=args.wdl_weight,
+                    )
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
+
+                    grad_steps += 1
+                    if not swa_reset_done and frac >= 0.78:
+                        sync_weights(ema_model, model)
+                        swa_reset_done = True
+                    ema_updater.update(args.ema_decay)
+
+                    loss_acc_gpu += lvec
+                    loss_cnt += 1
+
+                sync_every = max(8, 16384 // args.batch_size)
+                if grad_steps - last_sync_step >= sync_every:
+                    if args.fp8_infer:
+                        sync_weights_fp8(infer_model, model)
+                    elif infer_syncer is not None:
+                        infer_syncer.sync()
+                    else:
+                        sync_weights(infer_model, model)
+                    for e in engs:
+                        lib.sp_clear_cache(e)
+                    last_sync_step = grad_steps
+                torch.cuda.synchronize()
+                t_tr_acc += time.perf_counter() - t1
+
+            # ---- C. Periodic telemetry (every 30s) & checkpoints ----
+            now = time.perf_counter()
+            if now - last_log_t >= 30.0:
+                st = get_combined_stats()
+                el = now - t_start
+                g_tot = max(1, st.total_games)
+                avg_ply = st.total_plies / g_tot
+                win_pct = 100.0 * st.games_win / g_tot
+                mate_pct = 100.0 * st.games_mate / g_tot
+                res_pct = 100.0 * st.games_resign / g_tot
+                evals_s = st.total_evals / max(1e-3, el)
+                games_s = st.total_games / max(1e-3, el)
+                sp_pct = 100.0 * t_sp_acc / max(1e-3, t_sp_acc + t_tr_acc)
+                lc = max(1, loss_cnt)
+                lv = (loss_acc_gpu / lc).cpu().tolist()
+                loss_acc_gpu.zero_()
+                loss_cnt = 0
+                row = {
+                    "t": round(el, 1),
+                    "steps": grad_steps,
+                    "evals": int(st.total_evals),
+                    "evals_s": round(evals_s, 0),
+                    "games": int(st.total_games),
+                    "games_s": round(games_s, 1),
+                    "samples": replay.total_added,
+                    "win_w": replay.active_window(),
+                    "avg_ply": round(avg_ply, 1),
+                    "dec_pct": round(win_pct, 1),
+                    "mate_pct": round(mate_pct, 1),
+                    "res_pct": round(res_pct, 1),
+                    "sp_pct": round(sp_pct, 1),
+                    "pol": round(lv[1], 4),
+                    "wdl": round(lv[2], 4),
+                    "mlh": round(lv[3], 4),
+                    "fut": round(lv[5], 4),
+                    "cq": round(lv[6], 4),
+                    "tac": round(lv[7], 4),
+                }
+                metrics_log.append(row)
+                print(
+                    f"[t={el:6.1f}s] steps={grad_steps:6d} | evals/s={evals_s:7,.0f} games={st.total_games:7,d} ({games_s:5.1f}/s) "
+                    f"| ply={avg_ply:4.1f} dec={win_pct:4.1f}% mate={mate_pct:4.1f}% "
+                    f"| L(pol={row['pol']:.3f} wdl={row['wdl']:.3f} fut={row['fut']:.3f} cq={row['cq']:.3f} tac={row['tac']:.3f}) "
+                    f"| win={replay.active_window()//1000}k sp={sp_pct:.0f}%",
+                    flush=True,
+                )
+                last_log_t = now
+
+            if args.save_every > 0 and (now - last_save_t >= args.save_every):
+                mins = int(round((now - t_start) / 60.0))
+                torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps, "args": vars(args)},
+                           run_dir / f"ckpt_{mins:02d}m.pt")
+                print(f"[CKPT] saved ckpt_{mins:02d}m.pt at t={now-t_start:.1f}s", flush=True)
+                last_save_t = now
+
+        # Final export strictly within budget!
+        calibrate_bn(ema_model, replay, unpacker, is_nhwc, batches=32, batch_size=1024)
+        st = get_combined_stats()
+        torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps, "args": vars(args)},
+                   run_dir / "final.pt")
+        if args.in_c == 34 and not args.tac_aux:
+            try:
+                export_to_lc0_pbgz(ema_model, run_dir / "final_ema.pb.gz", fp16=True)
+            except Exception as ex:
+                print(f"[WARN] export_to_lc0_pbgz skipped: {ex}", flush=True)
+        (run_dir / "metrics.json").write_text(json.dumps(metrics_log, indent=2))
+        total_el = time.perf_counter() - t_start
+        print(
+            f"[DONE] total_wall={total_el:.2f}s | steps={grad_steps} | games={st.total_games:,d} "
+            f"| moves={st.total_moves:,d} | evals={st.total_evals:,d} ({st.total_evals/total_el:,.0f}/s) "
+            f"| saved {run_dir/'final.pt'}",
+            flush=True,
+        )
+    finally:
+        for e in engs:
+            lib.sp_destroy(e)
+
+
+if __name__ == "__main__":
+    main()

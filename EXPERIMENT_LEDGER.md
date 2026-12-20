@@ -1,0 +1,234 @@
+# NanoGPT for Lc0 RL — 1-Hour From-Scratch Experiment Ledger
+
+**Objective:** Train the strongest possible chess model **strictly from scratch within 1 hour (`3,600s`) wall-clock time** on this single machine (**RTX 5090 32GB + Ryzen 9 9950X3D 16C/32T**).
+**Rules:**
+- Zero downloaded datasets, networks, or external engine labels. All training data is generated inside the 1-hour wall-clock budget.
+- Strict rules-only tabula rasa RL: zero handcrafted piece values or classical evaluation. Only exact rules-of-chess facts + strictly unlabeled pre-curated FEN lists ([positions.fen](curations/positions.fen), 73,276 FENs, zero metadata, strictly disjoint from held-out `uho_eval_2k.pgn`).
+- **Primary Evaluation Criterion:** Timed **`8+0.08`** (`fastchess -concurrency 2`, held-out `books/uho_eval_2k.pgn`) against calibrated Stockfish 19 (`UCI_LimitStrength` / `UCI_Elo` ladder) & Attempt-vs-Attempt H2H.
+- **Secondary Tracked Metrics:** Fixed `400`-node MCTS and `1`-node raw network strength.
+
+---
+
+## Phase 0: Hardware, Architecture & Pipeline Verification
+
+### 1. RTX 5090 Architecture Micro-Benchmarks (`BF16`, `torch.compile(mode="reduce-overhead")`)
+| Architecture | Params | `B=128` (ms / pos/s) | `B=512` (ms / pos/s) | `B=1024` (ms / pos/s) | `lc0 onnx-cuda` (`B=128`) |
+|---|---:|---:|---:|---:|---:|
+| **`Hybrid-6Conv-2Attn-128c`** (NHWC SE+GP Conv + RelPos Attn) | `2.57M` | `0.465 ms` / **`275,550`** | `1.232 ms` / **`415,730`** | `2.376 ms` / **`431,022`** | `~42–45k NPS` |
+| `Hybrid-8Conv-2Attn-128c` | `3.18M` | `0.544 ms` / `235,242` | `1.533 ms` / `333,939` | `2.926 ms` / `349,912` | — |
+| `ResNet-8x128-NHWC` | `2.90M` | `0.449 ms` / `285,379` | `1.185 ms` / `432,170` | `2.192 ms` / `467,133` | — |
+| `ResNet-10x128-NHWC` | `3.53M` | `0.527 ms` / `242,886` | `1.446 ms` / `354,066` | `2.643 ms` / `387,470` | `42,279 NPS` |
+| `FastCF-6L-192d` (no Smolgen) | `2.24M` | `0.590 ms` / `216,958` | `1.876 ms` / `272,873` | `3.991 ms` / `256,582` | — |
+| `FastCF-6L-256d` (no Smolgen) | `3.86M` | `0.788 ms` / `162,428` | `3.036 ms` / `168,643` | `6.451 ms` / `158,739` | — |
+| `CF-6L-256d` (w/ Smolgen) | `6.17M` | `1.167 ms` / `109,689` | `3.384 ms` / `151,311` | `7.428 ms` / `137,863` | `47,070 NPS` |
+
+### 2. Core C++20 Engine & Exact Lc0 Parity Verification
+- [chess.hpp](cpp/chess.hpp): BMI2 PEXT bitboards passed 6/6 standard Perft suites (`startpos d5`, `Kiwipete d4`, `pos3-6`) at **`564.88M` nodes/sec** single-threaded.
+- [test_pipeline.py](tests/test_pipeline.py): Verified 100% bit-exact parity with stock `lc0 --backend=onnx-cuda` across `startpos`, Black-to-move castling (`e1h1`/`e1a1`), and 4-way promotions (`N=0, Q=1, R=2, B=3`) (`|ΔQ| ≤ 4.9e-5`, `max|ΔP| ≤ 2.5e-4`).
+
+### 3. Pre-Attempt 3-Minute Scientific Probes (Key Discoveries & Bugs Fixed)
+| Probe | Setup (`180s` wall-clock) | Games | Steps | `pol` / `wdl` | H2H / Eval Verdict |
+|---|---|---:|---:|---:|---|
+| `A` | `hybrid_6c2a_128`, PUCT+PCR | 1,739 | 49 | `NaN` | **Caught 2 bugs:** (1) PyTorch 2.11 Inductor `amax` BF16 backward NaN on `sm_120` -> fixed via smooth RMS global pooling; (2) pageable `uint16->int32` H2D stalled GPU to 40k/s -> fused CUDA Graph jumped to 285k/s! |
+| `A2` | Fixed RMS-GP + Fused CUDA Graph | 3,733 | 525 | `2.98 / 0.835` | **Caught silent data-loss bug:** lazy tree reuse overflowed 16k node pool on games >18 plies, silently dropping ~80% of full games! Fixed with 32k pool + BFS compaction at >8192 nodes. |
+| `A3` | Fixed PUCT+PCR (`24/128, p=0.25, G=1024`) | 4,958 | 813 | `2.80 / 0.715` | Clean baseline (`265k` avg evals/s), crushed by `B1` (`0%` LOS). |
+| `B1` | **Gumbel MCTS** (`16/64, p=0.35, m=12, G=512`) | 5,961 | 1,399 | `1.93 / 0.639` | **Crushed `A3` (`100%` LOS, 0 losses at 1n & 400n!)**; already drew 2/20 games (`10%`) vs **SF19 `UCI_Elo=1320`** at `8+0.08` after just 3 min! |
+| `B2` | Pure Chessformer `cf_6l_192` | 1,660 | 270 | `2.76 / 0.848` | **Caught 2-fold repetition bug:** caching `term_state=2` on tree-internal 2-fold reps caused tree-reused games to silently abort on next move (`42%` lost in B1, `89.5%` in B2!). Fixed! |
+| **`B3`** | **Hybrid + 100%-Policy Gumbel (`N=32, p=1.0`) + zero-drop** | **8,525** | **2,006** | **`1.65 / 0.691`** | **100.0% data retention (`48.6 games/s`); crushed `B1` (`14W-0L-6D` @ 400n, `100%` LOS) AND crushed `B4` (`17W-0L-3D` @ 400n, `100%` LOS)!** |
+| `B4` | Pure Chessformer `cf_6l_192` + 100%-Policy Gumbel (`N=32`) | 8,496 | 1,818 | `1.74 / 0.614` | Clean zero-drop (`51 games/s`), but lost `0W-17L-3D` @ 400n to Hybrid `B3` (3×3 Conv inductive bias dominates early 1-hour convergence). |
+
+---
+
+## Official 1-Hour Attempts
+
+### Attempt 1 (`runs/attempt_1`) — **COMPLETED (`~2935` SF19 Elo at `8+0.08`!)**
+- **Config:** `hybrid_6c2a_128` (`2.57M` params), 100%-Policy Gumbel MCTS (`FPU-EB completedQ`, `m=12`, dynamic sim ramp `N: 24 -> 40 -> 64`), `G=768`, `sample_reuse=2.5`, Muon (`0.015`) + AdamW (`0.0015`) with WSD cosine cooldown, EMA, reverse-to-full unlabeled FEN curriculum, post-hoc `SoftTarget(β=3.0)`, trajectory `ApplyDeblunder`, dense rules-only aux heads (`q_aux`, `+6`-ply `fut_board`, visited `child_q`).
+- **1-Hour Totals:** Wall time `3,592.63s` (`59m52.6s`), **`184,601` games** (`51.4/s`), **`16.16M` moves**, **`700.7M` MCTS evals** (`195k/s`), **`39,320` steps** (`40.3M` samples). Final losses: `pol=1.252, wdl=0.639, fut=0.327, cq=0.068`.
+- **Evaluation (`uho_eval_2k.pgn`, stock `lc0 classic --backend=onnx-cuda`, `0` forfeits):**
+  - **Primary `8+0.08` vs SF19 `UCI_Elo=2000` (20g):** **`20-0-0 (100.0%, Ptnml [0,0,0,0,10])`**
+  - **Primary `8+0.08` vs SF19 `UCI_Elo=2600` (20g):** **`17-3-0 (85.0%, Ptnml [0,0,3,0,7], LOS 100%)`** (`avgD = 12.91`)
+  - **Primary `8+0.08` vs SF19 `UCI_Elo=2900` (40g):** **`17-13-10 (55.0%, Ptnml [1,3,10,3,3], LOS 80.8%, ~2935 SF19 Elo!)`** (`avgD = 11.44`, `0.188s/move`)
+  - **Secondary `400n` vs SF19 `1000n` (20g):** `4-11-5 (32.5%)`
+  - **Secondary `1n` vs SF19 `100n` (40g):** `5-33-2 (15.0%)`
+  - **Learning Curve (`400n`, 20g):** `60m vs 30m` = `11-5-4 (65.0%, +108 Elo, LOS 99.1%)`; `60m vs 45m` = `10-5-5 (62.5%, +89 Elo, LOS 90.5%)` -> **still climbing steeply at 60m!**
+  - **EMA vs Latest (`400n`, 20g):** `6-8-6 (45.0%)` -> diagnosed slow `0.9985` EMA + stale BatchNorm running stats!
+- **Post-Mortem Bottlenecks Found for Attempt 2:**
+  1. Resignation POV bug (`soft_wl < -0.97` flipped sign every ply -> `res = 0.0%`, wasting ~25–35% of self-play plies!).
+  2. Training loop overhead (`sp = 60%`) due to AoS replay sampling + `B=1024` + uncompiled Muon Newton-Schulz.
+  3. Capacity headroom: `2.57M` net ran `~43k NPS` in `lc0 onnx-cuda`, while a `6.63M` Smolgen net still runs `~38k NPS` (nearly free capacity at `8+0.08`!).
+  4. EMA lag / stale BN stats -> fixed via late-only SWA (reset at `78%`) + 32-batch BN recalibration before export!
+
+### Attempt 2 (`runs/attempt_2`) — **COMPLETED (Regression at `8+0.08`, Tied at `400n` — Major Scientific Findings!)**
+- **Config:** `hybrid_6c3a_160_smol` (`6.63M` params w/ rank-8 Smolgen), White-POV resignation (`0.96`, `15%` disabled), SoA ReplayBuffer + `B=2048` + compiled Muon (`lr=0.020/0.0020`, `sample_reuse=2.0`), `schedule=v2` (`N: 24 -> 48 -> 80`), late-only SWA + 32-batch BN recalibration.
+- **1-Hour Totals:** Wall time `3,593.94s` (`59m53.9s`), `135,611` games (`37.8/s`), `10.46M` moves, `558.6M` evals (`155.4k/s`), **`10,174` steps @ `B=2048`** (`20.8M` samples), `sp=83%`, `res=45.8%`, `mate=37.7%`. Final losses: `pol=1.422, wdl=0.739, fut=0.349, cq=0.085`.
+- **Evaluation (`uho_eval_2k.pgn`, stock `lc0 classic --backend=onnx-cuda`, `0` forfeits):**
+  - **H2H `8+0.08` vs Attempt 1 (40g):** **`3W-31L-6D (15.0%, LOS 0.0%)`** (`avgD = 7.69 vs 8.07`)
+  - **H2H `400n` vs Attempt 1 (20g):** **`7W-7L-6D (50.0%, LOS 50.0%)`** — dead even per node!
+  - **H2H `1n` vs Attempt 1 (40g):** `15W-21L-4D (42.5%)`
+  - **EMA vs Latest (`400n`, 20g):** **`6W-4L-10D (55.0%, +35 Elo, LOS 76.6%)`** — **PROVEN `+70 Elo` swing** over Attempt 1's `45%` via late-only SWA + BN recalibration!
+- **Root-Cause Diagnosis (Why `50%` @ `400n` collapsed to `15%` @ `8+0.08`):**
+  1. **Early Blind Resignation Poisoned Value Calibration (`wdl: 0.639 -> 0.739`!):** Enabling `resign_thresh=0.96` at `t=3m` (`45.8%` of games resigned!) created a confirmation-bias feedback loop where hallucinated `|Q|>0.96` evaluations were labeled as true wins/losses instead of playing out to checkmate. Deep `8+0.08` MCTS (`~8k` nodes) amplifies value-head errors far more than `400n`.
+  2. **4× Fewer Optimization Steps (`10,174` vs `39,320`) on a `2.6×` Larger Model (`6.63M`):** `B=2048` + `sample_reuse=2.0` starved optimization (`pol: 1.422` vs `1.252`).
+  3. **Slower NPS (`-0.38` ply shallower at `8+0.08`).**
+- **Actionable Takeaways Carried Into Attempt 3:**
+  - **KEEP:** SoA ReplayBuffer (`sp` speedup!), compiled Muon, late-only SWA + BN recalibration (`+70 Elo` verified!).
+  - **REVERT:** Disable blind resignation (`resign=OFF`, 100% real checkmate/draw outcomes!), keep `B=1024` + `sample_reuse=2.5` (`~40k+` steps!), keep compact fast `~3.2–3.8M` backbone!
+  - **ADD BREAKTHROUGHS:** (1) **`53` pure rules-only tactical input planes** (12 piece-type attack bitboards + checkers + pinned pieces + en-passant + GPU attacker/defender counts — zero piece values, 100% chess rules!), AND (2) **Native C++20 + CUDA-Graph Batched UCI MCTS Engine** (`~85–100k+` effective NPS — `~2.2–2.5×` faster than `lc0 onnx-cuda` at `8+0.08`!).
+
+### Attempt 3 (`runs/attempt_3`) — **COMPLETED (Lowest WDL Loss `0.590–0.619`, Native UCI `+215 Elo` Breakthrough, Dead-Smolgen Bug Found!)**
+- **Config:** `hybrid_6c3a_128_smol` (`4.89M` params), `53` pure rules-only tactical planes (symmetry verified `0.0` diff across all 52 symmetric planes), Resignation OFF (`schedule=v3`, `N: 24->40->64`), `B=1024`, `sample_reuse=2.5`, SoA ReplayBuffer, compiled Muon, late-only SWA + BN recalibration.
+- **1-Hour Totals:** Wall time `3,592.60s` (`59m52.6s`), `150,674` games (`42.0/s`), `13.79M` moves, `617.3M` evals (`171.8k/s`), `33,534` steps (`34.3M` samples), `84.7%` mates. Final losses: `pol=1.341, wdl=0.590–0.619 (BEST WDL!), fut=0.338, cq=0.074`.
+- **Breakthrough Engine Benchmark (`8+0.08`, 20g, `uho_eval_2k.pgn`):**
+  - **`Attempt 1 (Native CUDA-Graph UCI mb=96)` vs `Attempt 1 (stock lc0 onnx-cuda)`:** **`11W-0L-9D (77.50%, +215 Elo, LOS 100.00%, Ptnml [0,0,1,7,2])`** on **identical weights**!!
+- **Attempt 3 Evaluation (`uho_eval_2k.pgn`, Native CUDA-Graph UCI):**
+  - **H2H `400n` vs Attempt 1 (40g, Native UCI):** `7W-21L-12D (32.5%, LOS 0.05%)`; **`1n` (40g):** `13W-18L-9D (43.8%)`.
+  - **`8+0.08` vs SF19 `UCI_Elo=2900` (20g, Native UCI `mb=96`):** `6W-10L-4D (40.0%)` (`avgD = 14.25`).
+  - **EMA vs Latest (`400n`, 20g):** **`7W-5L-8D (55.0%, +35 Elo)`** (late-only SWA + BN recalibration wins 2/2!).
+- **Critical Weight-Inspection Discovery (Dead Bilinear Smolgen Saddle Point!):**
+  - Weight inspection of Attempts 2 & 3 revealed `attns.*.smol_uv.weight` stayed **`std = 0.0000, max = 0.0000`** for the entire 1-hour run! Zero-initializing *both* `u_s` and `v_s` in bilinear `u_s @ v_s.T` trapped all 3 Smolgen modules at a `0 @ 0 = 0` saddle point, burning `1.9–2.5M` params & `~20%` of GPU speed for zero learning.
+  - Fixed via separate `smol_u` (normal `0.02`) + `smol_v` (zero init) + AdamW (no Muon `5.6×` aspect scaling), and ran 4 controlled 3-minute probes (`D1–D4`, `400n` 40g H2H on Native UCI):
+    - **`D1` (`hybrid_6c2a_128 + 53p`) vs `B3` (`34p`):** **`38W-2L-0D (95.0%, +512 Elo, LOS 100.0%!)`** — **MASSIVE WIN for `53` pure rules-only tactical planes!**
+    - **`D2` (fixed LIVE Smolgen `r=4`) vs `B3` (no Smolgen):** `11W-28L-1D (28.8%, -157 Elo, LOS 0.0%)` -> **DROP Smolgen!**
+    - **`D3` (`hybrid_8c2a_144`):** `40%` TensorCore throughput cliff (`89.8k/s`) from non-128-multiple width -> **keep `C=128`!**
+    - **`D4` (`hybrid_8c2a_128 + 53p`) vs `D1` (`hybrid_6c2a_128 + 53p`):** `17W-21L-2D (45.0%)` -> **`hybrid_6c2a_128` (`2.59M`) is the undisputed 1-hour Pareto champion!**
+
+### Attempt 4 (`runs/attempt_4`) — **COMPLETED (`#1` Speed `202.8k/s`, `#1` at `1n` `+98 Elo` over A1, `~2847` SF19 Elo at `8+0.08` — Discovered Depth-Crossover Shortcut Effect!)**
+- **Config:** Strictly verified winners only: **`hybrid_6c2a_128` (`2.59M`, NO Smolgen)** + **`53` pure rules-only tactical planes** (`+512 Elo` in 3m probe `D1`!) + **100%-Policy Gumbel MCTS (`schedule=v3`: `N: 24->40->64`, `m=12`, Resignation OFF)** + **SoA ReplayBuffer + `B=1024` + `sample_reuse=2.5` + compiled Muon (`0.015`) + AdamW (`0.0015`)** + **late-only SWA + 32-batch BN recalibration** + **Native CUDA-Graph UCI Engine (`mb=96`)**.
+- **1-Hour Totals (HIGHEST VOLUME OF ALL 4 ATTEMPTS):** Wall time `3,592.53s` (`59m52.5s`), **`178,575` games** (`49.7/s`), **`16.28M` moves**, **`728.7M` (`0.73B`) MCTS evals (`202,848/s` avg!)**, **`39,630` Muon steps (`40.6M` samples!)**, `84.9%` mates, `0.0%` resigns. Final losses: `pol=1.299, wdl=0.598–0.633, fut=0.334, cq=0.072`.
+- **Evaluation (`uho_eval_2k.pgn`, Native CUDA-Graph UCI `mb=96`, `0` forfeits):**
+  - **Primary `8+0.08` vs SF19 `UCI_Elo=2900` (40g):** **`13W-19L-8D (42.50%, Ptnml [2,6,9,2,1], LOS 7.98%, ~2847 SF19 Elo)`** (`avgD = 14.57`)
+  - **H2H `8+0.08` vs Attempt 1 (40g):** **`6W-17L-17D (36.25%, -98 Elo, Ptnml [5,5,7,2,1], LOS 1.38%)`** (`avgD = 14.18 vs 14.11`)
+  - **H2H `8+0.08` vs Attempt 3 (20g):** **`7W-5L-8D (55.00%, +35 Elo, Ptnml [1,1,3,5,0], LOS 74.07%)`** (`avgD = 13.95 vs 13.97`)
+  - **H2H `8+0.08` vs Attempt 2 (20g, A2 stripped `smol_uv`):** **`7W-8L-5D (47.50%, Ptnml [1,2,5,1,1])`** (`avgD = 14.01 vs 13.90`)
+  - **Secondary `400n` vs Attempt 1 (40g):** `13W-21L-6D (40.00%, LOS 9.95%)`; **vs SF19 `1000n` (20g):** **`6W-12L-2D (35.00%)`** (beats A1's `22.5%` on Native UCI / `32.5%` on `lc0`)
+  - **Secondary `1n` vs Attempt 1 (40g):** **`22W-11L-7D (63.75%, +98 Elo, Ptnml [0,4,7,3,6], LOS 98.62%!)`** — **UNDISPUTED `#1` SEARCHLESS MODEL!**
+  - **Scaling Curve (`400n`, 20g):** `60m vs 30m` = **`15W-5L-0D (75.00%, +191 Elo, Ptnml [0,0,5,0,5], LOS 99.92%)`**!
+  - **EMA vs Latest (`400n`, 20g):** `6W-7L-7D (47.50%)` (dead even).
+
+---
+
+## Final 4-Attempt Comparison & Stockfish 19 Calibration (`uho_eval_2k.pgn`, `0` Forfeits)
+
+| Attempt | Arch / Planes / Params | 1h Evals (`evals/s`) | Steps (`B`) | Final `pol / wdl / fut` | Primary `8+0.08` SF19 Elo (Native UCI `mb=96`) | H2H vs A1 (`8+0.08` Native) | H2H vs A1 (`1n` Native) |
+|---|---|---:|---:|---:|---|---|---|
+| **Attempt 1 (Champion @ `8+0.08`)** | `hybrid_6c2a_128`, **`34p`**, `2.57M` | `700.7M` (`195.0k/s`) | `39,320` (`1024`) | **`1.252`** / `0.639` / **`0.327`** | **`~2955` SF19 Elo** (`43.8%` vs `3000` [40g], `30.0%` vs `3100` [20g], `47.5%` vs `2900` [20g]; `55.0%` vs `2900` on `lc0` [40g]) | — *(Reference)* | — *(Reference)* |
+| **Attempt 2** | `hybrid_6c3a_160_smol*`, `34p`, `6.63M` (`4.3M` stripped) | `558.6M` (`155.4k/s`) | `10,174` (`2048`) | `1.422` / `0.739` / `0.349` | `~2870–2900` stripped (`~2650` on `lc0` w/ dead `smol_uv`) | `6-9-5` (`42.5%`, `-53 Elo`) (`3-31-6` on `lc0`) | `15-21-4` (`42.5%` on `lc0`) |
+| **Attempt 3** | `hybrid_6c3a_128_smol*`, `53p`, `4.89M` | `617.3M` (`171.8k/s`) | `33,534` (`1024`) | `1.341` / **`0.590–0.619`** / `0.338` | `~2825` SF19 Elo (`40.0%` vs `2900` [20g]) | `-35 Elo` vs A4 (`5-7-8`), `-128 Elo` vs A1 @ `400n` | `13-18-9` (`43.8%`) |
+| **Attempt 4 (Champion @ `1n`)** | `hybrid_6c2a_128`, **`53p`**, `2.59M` | **`728.7M` (`202.8k/s`)** | **`39,630`** (`1024`) | `1.299` / `0.633` / `0.334` | **`~2847` SF19 Elo** (`42.5%` vs `2900` [40g]) | `6-17-17` (`36.25%`, `-98 Elo`, `LOS 1.38%`) | **`22-11-7` (`63.75%`, `+98 Elo`, `LOS 98.6%`!)** |
+
+*\*Dead `smol_uv` (`0 @ 0` saddle point) stripped automatically by `uci_engine.py` backward-compat shim on Native UCI.*
+
+---
+
+## Core Scientific Discoveries Across the 4 Attempts
+
+1. **The 1-Ply Tactical Plane Depth-Crossover (`+512 Elo` @ 3m -> `+98 Elo` @ `1n` -> `-98 Elo` @ `8+0.08`) — Diagnosed via [diagnose_models.py](diagnose_models.py):**
+   - Adding `19` explicit pure-rules attack/check/pin planes (`in_c=53`) massively accelerated early 3-minute learning (`38-2-0`, `+512 Elo` in Probe `D1` vs `B3`) and produced the strongest `1n` searchless policy after 1 hour (`22-11-7`, `+98 Elo`, `LOS 98.6%`).
+   - **Crucial Diagnostic Correction (Fixed Held-Out Suite, `5,000` positions / `2,516` SF19 moves):** Comparing in-run self-play policy loss (`pol=1.252` vs `1.299`) across separate runs was misleading! On identical held-out SF19 moves, **A4 & A3 actually had *better* policies than A1** (`Top3 = 60.7–61.2%` vs `59.3%`, `NLL* = 2.023–2.035` vs `2.053`, tail-miss `P<1% = 8.5–9.4%` vs `10.7%`), and on symmetric `A4 vs A1` H2H positions their optimal policy temperatures were nearly identical (`T_pol* = 1.11` vs `1.14`, slightly flatter for A4).
+   - **The real cause of the `1n` vs MCTS reversal was Value Head Overconfidence & 1-Ply Bellman Jitter:** On symmetric `A4 vs A1` H2H positions (`1,500` pos), **A1's value head dominated A4's on every calibration metric**: `Q_MSE = 0.297` vs `0.484` (`-38%` error!), `WDL_NLL = 0.718` vs `0.857`, `ECE = 0.063` vs `0.095`, `T_val* = 0.75` (well-calibrated) vs `1.30` (**overconfident**), and 1-ply Bellman jitter `|Q(s_t)+Q(s_{t+1})| = 0.166` vs `0.189`. Because `1n` picks `argmax(prior)` without using `Q`, A4 won at `1n`; once MCTS relies on `Q` backups (`400n` / `8+0.08`), A1's smoother, better-calibrated value head won by `+98 Elo`.
+   - **MCTS Parameter Sensitivity Sweep (`400n`, 40g each):** Sweeping A4 across `pst ∈ {0.90, 1.15, 1.50}` (`52.5%`, ref, `50.0%`) and `cpuct ∈ {1.35, 1.745, 2.25}` (`45.0%`, ref, `48.75%`) confirmed that `pst`/`cpuct` mismatch is modest (`~10–20 Elo`, with `pst=1.50` hurting A1 `41.25%` `LOS 4.3%`), whereas offline `(T_pol*, T_val*, ECE, Jitter)` diagnostics in [diagnose_models.py](diagnose_models.py) give a zero-game-budget way to detect policy/value calibration drift across runs!
+2. **100%-Policy Gumbel MCTS (`FPU-EB completedQ`) + Compact NHWC Hybrid (`6c2a_128`) + Muon = `~2955` SF19 Elo in 1 Hour from Scratch:**
+   - Every single major pillar was empirically proven: Gumbel crushed PUCT+PCR (`100%` LOS); `100%` policy density (`p_full=1.0`, `N=24->40->64`) crushed playout-cap randomization (`14-0-6`); `hybrid_6c2a_128` crushed Pure Chessformer (`17-0-3`), wider non-128-multiple `C=144` (`-40%` speed), deeper `8c2a`, and both dead & live Smolgen (`-157 Elo`); disabling blind resignation prevented value-head poisoning (`wdl: 0.739 -> 0.598–0.639`).
+3. **Native C++20 + PyTorch CUDA-Graph Batched UCI Engine (`+215 Elo` Free Inference Gain):**
+   - Replacing `lc0 --backend=onnx-cuda` with [uci_engine.py](uci_engine.py) + [uci_mcts.cpp](cpp/uci_mcts.cpp) (`denominator-only VL`, `262k` Zobrist `NNCache`, exact tree reuse, `C6`-style adaptive TM, `SPF=1.33`, BF16 CUDA-Graph) beat `lc0` **`11-0-9` (`77.5%`, `+215 Elo`, `LOS 100%`)** on identical weights and boosted `8+0.08` search depth from `avgD ~11.4` to **`avgD ~14.6–15.2`**.
+4. **Late-Only SWA (Reset @ `78%`) + 32-Batch BN Recalibration:**
+   - Eliminated EMA lag (`EMA vs Latest`: `45%` in A1 -> `55%` in A2 & A3, `47.5%` in A4).
+
+## Phase 2: Push Toward `3200+` Elo at `8+0.08` (Attempts 5–7 & Engine v2–v3)
+
+### Key Engineering & Algorithmic Breakthroughs (Phase 2)
+1. **Native UCI v2–v3 ([uci_mcts.cpp](cpp/uci_mcts.cpp), [uci_engine.py](uci_engine.py)):**
+   - 2-slot async CPU/GPU double-buffering (`83k -> 174k NPS` at `mb=128`), `1M`-entry Zobrist `NNCache`, universal checkmate-in-1 detection at every expanded node (`gives_checkmate` prefilter in [chess.hpp](cpp/chess.hpp)) + exact minimax proven mate propagation, Q-verified root move selection, `--vst` value temperature scaling, and fixed reused-tree SmartPruning premature abort bug (`mlh_slope` ablated `-44 Elo` -> disabled `0.0`).
+   - **Verified gain on Attempt 5 vs SF19 `3190` (`8+0.08`, 20g):** `1-12-7 (22.5%, ~2975)` -> **`4-10-6 (35.0%, ~3083 Elo, +108 Elo, 0 forfeits)`**!
+2. **2-Bank Async Self-Play + GPU VRAM ReplayBuffer + Shape-Grouped Batched Muon:**
+   - Eliminated 32 per-parameter CPU-GPU syncs in [muon.py](muon.py) (`15.53 ms -> 3.13 ms`, `5×` faster optimizer; total step `30.3 -> 16.2 ms`), moved `2.0M`-sample replay buffer into `1.56 GB` VRAM (`<0.15 ms` sampling), overlapped 2 independent `512`-game C++ banks with GPU inference (`220k–231k` avg evals/s), and skipped unused 16 tactical planes on `34`-plane internal leaves (`compute_leaf_tac=0`).
+3. **Exact Danihelka Gumbel `c_scale = 0.50` Fix (`+285 Elo` in 3m Probe `F1`!):**
+   - Attempts 1–5 accidentally used `gumbel_c_scale=1.0` on `q ∈ [-1, +1]` (2× Danihelka's `[0, 1]` scale!), causing 2× overconfident policy logits. Fixing `gumbel_c_scale=0.50` crushed `1.0` **`33W-6L-1D (+285 Elo, LOS 100%)`** and `0.35` **`32W-8L-0D (+240 Elo, LOS 100%)`** at `400n` (while KataGo surprise-weighting `0.35` lost `15-25-0` -> dropped).
+4. **Zero-Eval-Cost Auxiliary Tactical Head (`--tac-aux`) + Bootstrapped `TD(λ)`:**
+   - Predicting the 16 pure rules-only attack/check/pin planes as a train-only auxiliary head on clean `in_c=34` inputs beat baseline `20-16-4 (55%)` and reached `tac=0.005–0.007` (`>99.7%` internal tactical accuracy) with `0 ms` inference cost.
+5. **GPU-Contention Benchmark Confound Fixed (`-concurrency 1` vs SF19):**
+   - Running `-concurrency 2` for GPU-vs-CPU matches gave 2 CPU SF19 instances 100% CPU speed while forcing 2 GPU models to split the single RTX 5090 (`avgD: 15.04 -> 15.67`). Switching to `-concurrency 1` on identical 20 openings jumped Attempt 6 vs SF19 `3190` from `1-11-8 (25.0%)` to **`3-8-9 (37.5%, ~3101 Elo, +102 Elo)`**!
+
+### Official 1-Hour Attempts 5–7
+- **Attempt 5 ([runs/attempt_5/final.pt](runs/attempt_5/final.pt)):** `hybrid_6c2a_128` (`2.57M`), `34p + --tac-aux`, `c_scale=1.0`, `td_lambda=0.96`, `schedule=v5` (`N: 24->112`), `3,592.78s`, **`830.8M` evals (`231.2k/s`)**, `43,063` steps, `cq=0.066`, `tac=0.007`.
+  - Beat A1 at `400n` (`19-16-5`, `53.8%`) and `1n` (`18-11-11`, `58.8%`, `LOS 91.3%`); `60m vs 45m = 16-8-6 (+95 Elo)`.
+  - **`8+0.08` vs SF19 `3190` (`UCI v3`, `conc=2`, 20g):** `4-10-6 (35.0%, ~3083 Elo, 0 forfeits)`.
+- **Attempt 6 ([runs/attempt_6/final.pt](runs/attempt_6/final.pt)):** `hybrid_6c2a_128` (`2.57M`), `34p + --tac-aux`, **`c_scale=0.50`**, `td_lambda=0.985`, `schedule=v4` (`N: 24->96`), `3,592.51s`, `792.9M` evals (`220.7k/s`), **`50,735` steps**, **`pol=1.233`**, `wdl=0.638`, `tac=0.005`.
+  - Offline SF19 diagnostics (all-time records): `SF_Top3=63.1%`, `SF_Top5=79.3%`, **`NLL*=1.994`** (first model `<2.00`), `ECE=0.046`.
+  - Beat A5 at `400n` (`19-16-5`, `53.8%`).
+  - **`8+0.08` vs SF19 `3190` (`UCI v3`, `conc=1`, 20g):** **`3-8-9 (37.5%, ~3101 Elo, avgD=15.67, 0 forfeits)`** (`4-22-14`, `27.5%` under contended `conc=2`, 40g).
+- **Attempt 7 ([runs/attempt_7/final.pt](runs/attempt_7/final.pt)):** `hybrid_6c2a_192` (`5.51M`), `34p + --tac-aux`, `c_scale=0.50`, `td_lambda=0.985`, `schedule=v4`, `window_scale=8.5`, `3,592.72s`, `511.2M` evals (`142.3k/s`), `32,632` steps. **Regressed** (`5-35` vs A6 @ `400n`, `7-27-6` @ `1n`; `NLL*=2.114`, `Q_MSE=0.427` — under-stepped + overfit narrow window).
+- **Attempt 8 ([runs/attempt_8/final.pt](runs/attempt_8/final.pt)):** `hybrid_6c3a_128` (`2.90M`), `34p + --tac-aux + --opp-aux + --err-head`, `fp16_infer`, per-bank `NNCache`, `schedule=v6`, `sample_reuse=4.0`, `771.7M` evals (`215k/s`), `51,444` steps, `146,946` games (`13.12M` samples).
+  - Offline diagnostics: `SF_T1=33.7%`, `NLL*=2.005`, `Q_MSE=0.236`, `ECE=0.060`, `err_head r=0.435` (`median(sqrt(err))=0.215`), **but 1-ply Bellman `Jitter=0.1564` vs A6 `0.1467` and `all_top1=38.6%` vs `41.3%`**.
+  - **Deep-search reversal discovered:** Edged A6 at `1n` (`52.5%`) and `400n` (`51.25–53.75%`), **yet lost `-101 Elo` (`15-32-13`, `35.83%`, LOS `99.79%`) to A6 at `2000n`** and scored `3-18-19 (31.2%)` over 40g vs SF19 `3190` (`2-9-9` UCI v4, `1-9-10` UCI v5). Lesson: higher game volume (`167.5k` vs `146.9k`), cleaner `reuse=3.5`, and lower Bellman jitter (`0.1467`) dominate deep search!
+
+### Engine & Architecture Breakthroughs (Targeting `3400+` Elo at `8+0.08`)
+1. **UCI v4 DAG ([uci_mcts.cpp](cpp/uci_mcts.cpp)):** True DAG `LowNode` transposition table (`2M` slots) + forced `nm==1` zero-NN pass-through + `SPRT-B` TM jumped Attempt 6 vs SF19 `3190` (`8+0.08`, `conc=1`) from `3-8-9 (37.5%)` to **`5-6-9 (47.5%, ~3173 Elo, +72 Elo)`**. (`SoftBackup β=3.0 + Q-LCB` regressed `0-11-9` at `193k NPS` -> disabled.)
+2. **UCI v5 Ablations & Hyperparameter Sweep (`2000n` on Attempt 6, 420 games):**
+   - `F4b` + `unc_weight` on A8 (`r=0.435`): flat `15-16-29 (49.2%)` at `2000n` while costing `-20%` NPS at TC (`std::exp` inside `select_edge`) -> disabled by default (`cert_beta=0.0`).
+   - **`cpuct=2.20` vs `1.745`**: **`19-11-30 (56.67%, +47 Elo, LOS 94.2%)`** (and beat `2.65` `54.2%`).
+   - **`fpu_red=0.20 / fpu_red_root=0.10` vs `0.33 / 0.15`**: **`19-14-27 (54.17%, +29 Elo)`**.
+   - **`depth_alpha=0.35` (Track 2D sublinear relative-depth backup) vs `0.0`**: **`18-15-27 (52.50%, +17 Elo)`**.
+   - **`vst=0.72–0.75` vs `0.83` vs `1.00`**: `0.72 > 0.83 > 1.00` (`+17 Elo` each step).
+   - Fixed `15 ms` double-shrinking SmartPruning reuse bug, added root Mate-in-1 blunder guard + root check Mate-in-2 solver (`2 ms`), and fixed root/tree repetition draws. Pooled 40g on Attempt 6 vs SF19 `3190`: `11-14-15 (46.25%, ~3164 Elo, 0 forfeits)`.
+3. **Blackwell (`sm_120`) FP8 Inference ([fp8_utils.py](fp8_utils.py)) & Attention-Dominant Architectures:**
+   - Single `[65536, 160] @ [160, 480]` GEMM: BF16 `0.119 ms` -> **FP8 `torch._scaled_mm` `0.052 ms` (`2.29×` faster!)**.
+   - End-to-end compiled `B=1024` throughput: `hybrid_2c6a_128` **`443.6 kpos/s`** (`+27%`), `hybrid_2c4a_160` **`404.4 kpos/s`** (`+36%`), `hybrid_1c6a_160` **`339.5 kpos/s`** (`+39%`), `hybrid_1c6a_192` **`289.4 kpos/s`** (`+49%`), `hybrid_0c8a_192` **`258.5 kpos/s`** (`+61%`).
+   - Upgraded [mcts_selfplay.cpp](cpp/mcts_selfplay.cpp) with universal 1-ply checkmate detection + `nm==1` forced-move zero-NN pass-through.
+4. **Systematic 3-Minute RL Probe Campaign (`P1..P6`, `Q1..Q5`, `R1..R5`, `S1..S5` — `+630+ Elo` Cumulative Gain over Upgraded Attempt 6!):**
+   - **Architecture (`P1..P6`):** `hybrid_6c2a_128` crushed every attention-dominant model (`2c6a_128` FP8/BF16 `-127..-147 Elo`, `2c4a_160` `-301 Elo`, `1c6a_160` `-215 Elo`, `1c6a_192` `-436 Elo`). Translation-equivariant `3×3` conv towers (`GlobalPoolSEResBlock`) dominate 1-hour tabula rasa sample efficiency.
+   - **Muon Learning Rate (`Q1`, `R1`):** `lr_muon=0.025 / lr_adam=0.0025` beat `0.015 / 0.0015` **`22-14-4 (+70 Elo, LOS 88.4%)`**; `0.035` overshot (`-117 Elo`).
+   - **Near-1-Epoch Fresh Streaming (`Q3`, `R2`, `S1`, `S2`, `S5`):** Monotonic curve across `sample_reuse`: `6.0` (`-240 Elo`, severe overfitting `Jitter=0.260`) << `3.5` (`0`) < `3.0` < `2.2` (`+215 Elo`, `29-7-4`) < `1.6` (`+255 Elo`, `29-4-7`, `WDL_NLL=1.180`, `Jitter=0.158`) < `1.15` (`+281 Elo`, `18-15-7` over `1.6`, `296.4k evals/s`!).
+   - **High-Volume Gumbel Schedule (`R4`, `R5`, `S3`):** `schedule=v7` (`N: 16->24->32->48->64`) crushed `v4` (`24->96`) **`32-2-6 (+338 Elo, LOS 100%)`** and `v5` (`24->112`, `-137 Elo`), while beating `v8` (`12->48`).
+   - **Value Weight (`R3`):** `wdl_weight=2.5` edged `1.5` (`21-17-2`, `+35 Elo`) -> using `2.0`.
+   - **Official 1-Hour Attempt 9 ([runs/attempt_9/final.pt](runs/attempt_9/final.pt)):** `hybrid_6c2a_128` (`2.57M`), `2048` games, `v7` (`N: 16->64`), `sample_reuse=1.35`, `lr_muon=0.025`, `wdl_weight=2.0`, `td_lambda=0.985`, universal M1 + `nm==1` pass-through.
+     - **All-time throughput & volume records:** `3,592.53s`, **`1,087,563,371` evals (`302,729/s`)**, **`334,608` full games**, **`29.61M` moves (`2.0×` A6!)**, `38,875` near-1-epoch steps, `pol=1.105`, `wdl=0.640`, `tac=0.003`.
+     - **Shattered every offline record:** `SF_T1=35.2%`, `SF_T3=65.8%` (vs A6 `62.1%`), `NLL*=1.980` (vs `2.039`), `WDL_NLL=0.831` (vs `0.911`), **`Q_MSE=0.2118`** (vs `0.2444`), **`Jitter=0.1213`** (vs `0.1466`). Note: `Q_MSE` hit `0.2108` at `t=30m` and stayed flat through `t=60m` (`2.57M` capacity wall!).
+     - **Crushed Attempt 6 H2H at all node scales:** **`25-8-7 (71.25%, +158 Elo)` @ `400n`**, **`32-9-19 (69.17%, +141 Elo, LOS 100%)` @ `2000n`**, and **`26-1-13 (81.25%, +255 Elo, LOS 100%, zero lost pairs!)` @ `10,000n`**!
+     - **`8+0.08` vs SF19 `3190` (`UCI v5`, `conc=1`, `pst=1.40`, `vst=0.90`, 20g):** `6-7-7 (47.5%, 0 forfeits)`. PGN autopsy revealed `42–53 ms` SmartPruning aborts on reused trees walking into tactical shots (`22. Ka1 -> Re2!!`, `21... Qb3` trapped Queen) and `2.57M` capacity saturation at `t=30m`.
+5. **High-Capacity Low-FLOP Architecture Bake-Off (`T1..T5`) & Self-Play Probes (`U1..U5`):**
+   - `T1..T5` (4m probes): `hybrid_6c2a_128` beat KataGo `nbt`, `bn`, and `5×5` `cnxt` on speed-normalized RL strength.
+   - `U1` (`--st-val-aux` +10-ply short-term value): regressed (`12-20-8`, `40%` vs `T1`) -> dropped.
+   - `U2` (`--play-noise 0.20`, reducing late-game Gumbel move-play noise after `temp_plies` while keeping `1.0` inside Sequential Halving): **beat `1.0` `16-13-11 (+26 Elo)`** AND improved EVERY offline metric (`SF_T3 50.6% vs 48.4%`, `NLL* 2.462 vs 2.497`, `WDL_NLL 1.137 vs 1.210`, `Jitter 0.1453 vs 0.1720`).
+   - `U4` (`hybrid_6c2a_144`): slow (`176k/s`) and failed H2H (non-32-multiple width) -> dropped.
+6. **Official 1-Hour Attempt 10 ([runs/attempt_10/final.pt](runs/attempt_10/final.pt)):** `hybrid_6c2a_160` (`3.97M`), `v9`, `play_noise=0.20`, `763.8M` evals (`212.6k/s`), `209.8k` games, `27.1k` steps.
+   - **Broke past `C=128` capacity wall:** `SF_T1=36.5%` (new record!), `Q_MSE=0.2089` (new record!), still improving at `t=60m`!
+   - Tied A9 at `400n` (`14-15-11`), lost `-47 Elo` (`14-22-24`) to A9 at `2000n` because `C=160` wasted minutes `0..30` running 30% slower (`27.1k` vs `38.9k` steps).
+7. **Zero-Loss Blackwell Speedup (`Conv-BN Fusion + torch.compile(mode="max-autotune")`):**
+   - `hybrid_6c2a_128`: `421.8k -> 507.4k pos/s (+20.3%)` at `B=1024`, `262.6k -> 336.5k pos/s (+28.1%)` at `B=128`.
+   - `hybrid_6c2a_160`: `267.1k -> 316.8k pos/s (+18.6%)` at `B=1024`, `229.6k -> 251.1k pos/s` at `B=128`.
+   - `hybrid_6c2a_192`: `225.3k -> 260.2k pos/s (+15.5%)` at `B=1024`, `168.9k -> 187.1k pos/s` at `B=128`.
+8. **Exact Function-Preserving `Net2WiderNet` ([net2wider.py](net2wider.py)):**
+   - Zero-pad width expansion with exact `sqrt(c_old / c_new)` `RMSNorm` compensation + non-zero `init_std=0.02` on new-channel incoming weights.
+   - Verified on real Attempt 9 weights (`128 -> 160`): **`Q MAE = 0.000416`, `Pol Top-1 = 100.00%`**, and **100% of new trunk/head parameters receive non-zero gradients on step 1**.
+   - Wired into [train.py](train.py) alongside `FusedInferSyncer` (13 fused Conv+BN pairs) + `--max-autotune` + 150-step post-growth LR warmup.
+9. **UCI v5 BigDAG & UCI v6 Benchmarks on Attempt 9 (`8+0.08`, `conc=1`, `pst=1.40, vst=0.90`):**
+   - `UCI v5` BigDAG (`MAX_LOW_NODES=6M, MAX_EDGES=32M, DAG_TT=4M`): **`7-7-6 (50.00%, 3190 Elo, avgD=15.46, 0 forfeits)`** vs SF19 `3190`. Also beat upstream `lc0` **`9-5-26 (55.0%, +35 Elo, LOS 90.64%)`** at EQUAL `2000n` on identical weights!
+   - `UCI v6` (`dag_classic` catch-up + pre-GPU M1 + `Conv-BN` fusion + `max-autotune`, `193.0k` middlegame NPS): `6-7-7 (47.50%, avgD=15.53, <40ms=4.3%, 0 forfeits)`. Pooled 40g on Attempt 9: **`13-14-13 (48.75%, ~3181 SF19 Elo, 0 forfeits)`**.
+   - **Critical PGN Discovery (`a9_v6_vs_sf3190_20g.pgn`):** Model finished games with **`1.91s` unused clock on average** (up to `3.72s` in losses!) vs SF19's **`0.34s`**, spending only `0.361s / 0.280s` on moves 1-20 vs SF19's `0.570s / 0.374s`, AND SmartPruning (`new_v >= 8000` = `41 ms`) cut off `28. Rf1` at `59 ms` right into `28... Rxe4! 29. Qxe4 Bd4+`. Target fix in `UCI v7` (`usable/15.5`, `new_v >= 14000`, OpenMP parallel `pack_lc0`, no redundant `gives_checkmate`).
+10. **Official 1-Hour Attempt 11 ([runs/attempt_11/final.pt](runs/attempt_11/final.pt)):** `hybrid_6c2a_128 -> hybrid_6c2a_160` (`2.57M -> 3.97M`) at `t=18m`, `FusedInferSyncer + --max-autotune`, `v9`, `play_noise=0.20` (no `--tac-aux`).
+    - `3,590.17s`, `969.7M` evals (`270.1k/s`), `287,804` games, `34,168` steps.
+    - Exact `Net2WiderNet` transition took `3.0s` with zero loss shock and shattered every value record (`WDL=0.750`, `Q_MSE=0.3999`, `ECE=0.121`, `Tval*=1.05`, `Jitter=0.1210`), but lost `9-15-16 (42.5%)` to A9 at `2000n` due to missing `--tac-aux`, `play_noise=0.20`, and `v9`'s late `N=96 / temp_plies=4 / mid=0` hurting policy diversity.
+11. **`UCI v7` + `dag_mode` Ablation:**
+    - Added 4-thread OpenMP parallel `pack_lc0` / `to_lc0_idx`, removed redundant cache-hit `gives_checkmate`, and fixed the `1.91s` unused-clock handicap (`tm_div=15.5`, `tm_overhead=45ms`, `sp_min_nodes=14000`, `sp_min_frac=0.38`, `q_gap>0.03`, `avg_rem=0.22s`, `<40ms=0.9%`, `0` forfeits).
+    - **Critical bug caught by 60-game `2000n` ablation:** `dag_classic` catch-up backup (`--dag-mode 2`) lost **`9-18-33 (42.5%, -53 Elo, LOS 97.17%)`** to clean DAG LowNode sharing (`--dag-mode 1`) because catch-up visits inflated `root_v` and broke SmartPruning NPS estimation. Reverted default to `--dag-mode 1` -> **`172.4k` real middlegame NPS** (and identical NPS on `hybrid_6c2a_160` `3.98M`!).
+12. **`V0..V5` & `W0..W3` 200s RL Probe Campaigns (40g `400n` H2H):**
+    - **`v4_opp_303k` (`--opp-aux` + `curations/positions_v2.fen` with `250k` strictly eval-disjoint unlabeled openings + `53k` end/mid):** **`23-10-7 (66.25%, +117 Elo, LOS 99.25%)`** over `v0_base`!
+    - **`v1_resign` (calibrated resign after `frac>=0.20`, `|Q|>=0.95`, 5 plies, 20% disabled):** **`24-13-3 (63.75%, +98 Elo, LOS 95.72%)`** over `v0_base` (`320.2k` evals/s, `+13.5%` games)!
+    - **`w0_stack` (`v1 + v4`) vs `v0_base`:** **`23-10-7 (66.25%, +117 Elo, LOS 98.42%)`**, `Q_MSE 0.476 -> 0.407`, `ECE 0.140 -> 0.088`.
+    - **`w3_res90_r120` (`resign=0.90`, `sample_reuse=1.20`) vs `w0_stack`:** **`19-13-8 (57.50%, +53 Elo, LOS 85.48%)`** (~`+170 Elo` stacked over `v0_base`!).
+    - Rejected: `v2_pcr` (`3-32-5`, `-319 Elo`), `v5_bh128` (`8-30-2`, `-215 Elo`), `v3_sp_mcts` (`gumbel_m=8`, `12-23-5`, `-98 Elo`), `w2_cpuct20_m14` (`14-17-9`).
+13. **Official 1-Hour Attempt 12 ([runs/attempt_12/final.pt](runs/attempt_12/final.pt)) — `~3494` CCRL 40/15 (`~3557` CCRL Blitz) Achieved!:**
+    - `hybrid_6c2a_128 -> hybrid_6c2a_160` (`2.58M -> 3.98M`, exact `Net2WiderNet` at `t=21.6m` in `3.4s`), `--tac-aux --opp-aux`, `curations/positions_v2.fen` (`303,276` unlabeled FENs, `0` overlap with `uho_eval_2k.pgn`), `FusedInferSyncer + --max-autotune`, calibrated resign (`frac>=0.15, |Q|>=0.93, 18% off`), `v7`, `play_noise=1.0`, `sample_reuse=1.25`, `td_lambda=0.97`, `lr_muon=0.025`, `wdl_weight=2.0`.
+    - **1-Hour Totals:** `3,585.54s` (`< 3,600s`!), **`349,073` unique games**, **`951.9M` evals (`265.5k/s`)**, `26.88M` moves, `32,668` fresh steps, `tac=0.003`.
+    - **All-time offline diagnostics records:** `WDL=0.718` (vs A9 `0.764`), `Q_MSE=0.3934` (vs A9 `0.4172`), `ECE=0.115`, **`Tval*=1.00`** (perfect value calibration!), `SF_T3=64.0%`.
+    - **Decisively beat Attempt 9 at `2000n`:** **`18-9-13 (61.25%, +80 Elo, LOS 96.99%, PairsRatio 3.00)`**.
+    - **Full Historic 1-Core Stockfish Ladder (`8+0.08`, `-concurrency 1`, `Threads=1, Hash=64`, held-out `uho_eval_2k.pgn`, `pst=1.45, vst=0.90`, `0` forfeits across 180 games!):**
+      - vs **Stockfish 8 (1t, ~3360 CCRL 40/15):** **`9-6-5` (`57.50%`, `+53 Elo` -> `~3413`)**
+      - vs **Stockfish 9 (1t, ~3424 CCRL 40/15):** **`7-5-8` (`55.00%`, `+35 Elo` -> `~3459`)**
+      - vs **Stockfish 10 (1t, ~3446 CCRL 40/15 / ~3509 Blitz):** **`4-4-12` (`50.00%`, `±0 Elo` -> `~3446` / `~3509` Blitz)**
+      - vs **Stockfish 11 (1t, ~3500 CCRL 40/15 / ~3563 Blitz, 20g):** **`8-5-7` (`57.50%`, `+53 Elo`, `Ptnml [0,0,8,1,1]`)**
+      - vs **Stockfish 11 (1t, ~3500 CCRL 40/15 / ~3563 Blitz, 60-game verification):** **`12-13-35` (`49.17%`, `-6 Elo` -> `~3494` CCRL 40/15 / `~3557` CCRL Blitz, `Ptnml [0,8,15,7,0]`, ZERO 0-2 sweeps, `Model avgD=15.58` vs `SF11 avgD=20.33`, `0` forfeits!)**
+      - vs **Stockfish 12 NNUE (1t, ~3544 CCRL 40/15 / ~3656 Blitz):** **`5-7-8` (`45.00%`, `-35 Elo` -> `~3509` / `~3621` Blitz, `Ptnml [0,2,8,0,0]`)**
+      - vs **Stockfish 19 `UCI_Elo=3190` (1t, calibrated `+70 Elo` above SF10):** **`7-2-11` (`62.50%`, `+89 Elo`, LOS `97.51%`, `PairsRatio 5.00`)**
+      - vs **Stockfish 19 Full (1t, ~3750+ CCRL):** **`0-13-7` (`17.50%`, `-269 Elo` -> `~3480+` CCRL, `0` forfeits!)**

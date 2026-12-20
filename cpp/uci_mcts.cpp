@@ -1,0 +1,1182 @@
+// Native C++20 DAG Batched PUCT MCTS Engine v4 for Ultra-Fast CUDA-Graph UCI Evaluation.
+// Major v4 Upgrades (100% pure rules of chess, zero handcrafted eval):
+//   1. True DAG Transposition-Shared LowNode Graph (dag_classic-style hash table):
+//      Transposed paths share searched LowNode Q, visits, and proven mates instantly!
+//   2. Forced Single-Move (nm == 1) Zero-NN Pass-Through:
+//      Extends forced check evasions & recaptures 2-6 plies with 0 GPU evals!
+//   3. Universal Check-Prefiltered 1-Ply Mate Detection + Exact Minimax Mate Solver propagation
+//   4. 2-Slot Async CPU/GPU Double-Buffering + 1,048,576-entry Zobrist NNCache
+//   5. Optional Visit-Weighted Boltzmann SoftBackup(beta) + Smooth Q_agg-LCB Root Readout
+//      (OpenBench #1388 STC winner, cleanly gated via cfg.soft_beta / cfg.ro_q_weight!)
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <omp.h>
+#include <string>
+#include <vector>
+
+#include "chess.hpp"
+
+namespace fast_rl {
+
+static constexpr int UCI_MAX_LEGAL = 218;
+static constexpr size_t NN_CACHE_BITS = 20;      // 1,048,576 entries (~280 MB)
+static constexpr size_t NN_CACHE_SIZE = 1ULL << NN_CACHE_BITS;
+static constexpr size_t NN_CACHE_MASK = NN_CACHE_SIZE - 1;
+static constexpr size_t DAG_TT_BITS = 22;        // 4,194,304 slots (~64 MB)
+static constexpr size_t DAG_TT_SIZE = 1ULL << DAG_TT_BITS;
+static constexpr size_t DAG_TT_MASK = DAG_TT_SIZE - 1;
+static constexpr size_t MAX_LOW_NODES = 6000000;
+static constexpr size_t MAX_EDGES = 32000000;
+
+struct LowNode {
+  uint64_t hash;
+  uint32_t first_edge;
+  uint16_t num_edges;
+  int8_t   term_state; // 0=open, -1=proven loss for STM, 1=proven win for STM, 2=perm draw
+  uint8_t  expanded;
+  uint8_t  mate_ply;
+  uint8_t  forced_single;
+  uint16_t _pad;
+  uint32_t visits;
+  uint32_t in_flight;
+  float    weight_sum; // sum of uncertainty*depth weights (equals visits when disabled)
+  float    wl_sum;
+  float    wl_sq_sum;
+  float    d_sum;
+  float    unc_sum;    // weighted sum of sigma_nn for F4b certainty-gated prior damping
+  float    q_leaf;
+  float    err_leaf;   // raw sigma_nn = sqrt(err_head)
+  float    q_soft;     // Boltzmann soft-minimax Q from this node's STM POV
+  float    mlh;
+};
+
+struct Edge {
+  uint32_t child_node; // 0 = not yet created/linked; >0 = index in nodes[]
+  uint32_t visits;     // edge-specific visits (for PUCT denominator & root counts)
+  uint32_t in_flight;  // edge-specific virtual loss
+  uint16_t move_data;
+  int16_t  lc0_idx;
+  float    prior;
+};
+
+struct DagTTEntry {
+  uint64_t hash;
+  uint32_t node_idx;   // 0 = empty
+  uint32_t gen;        // generation tag for O(1) clear!
+};
+
+struct CacheEntry {
+  uint64_t hash = 0;
+  float wl = 0.0f;
+  float d = 0.0f;
+  float mlh = 0.5f;
+  float err_sig = 0.215f;
+  uint16_t num_legal = 0;
+  uint8_t valid = 0;
+  uint16_t q_probs[128]{};
+};
+
+struct UciConfig {
+  float cpuct;
+  float cpuct_root;
+  float cpuct_base;
+  float cpuct_factor;
+  float fpu_red;
+  float fpu_red_root;
+  float soft_beta;    // 0.0 = standard mean Q; e.g. 3.0-4.0 = Boltzmann soft-minimax backup
+  float ro_q_weight;  // 0.0 = standard Q-verified visits; e.g. 10.0 = smooth Q-LCB root readout
+  float ro_lcb_k;     // e.g. 0.7
+  float spf;          // SmartPruningFactor (e.g. 1.33)
+  int   minibatch;    // e.g. 128
+  int   max_coll;     // e.g. 256
+  int   use_cache;    // 1 = enable NNCache
+  int   compute_tac;  // 1 = pack 16 tactical planes (in_c==53), 0 = skip (in_c==34)
+  int   use_dag;      // 1 = enable DAG LowNode transposition sharing, 0 = pure tree
+  // UCI v5 additions (appended at end for backward compatibility!)
+  int   use_unc_weight; // 1 = PR #2412 uncertainty weighting
+  float unc_mid;        // default 0.215f (median sigma_nn)
+  float unc_slope;      // default 25.0f
+  float unc_base;       // default 0.54f
+  float unc_scale;      // default 0.65f
+  float unc_cap;        // default 1.22f
+  float depth_alpha;    // Track 2D sublinear relative-depth weight: 1 + alpha * sqrt(dd), default 0.35f
+  float cert_beta;      // Track 3A F4b certainty-gated prior damping beta, default 0.70f
+};
+
+struct PendingLeaf {
+  uint32_t node_path[128];
+  uint32_t edge_path[128]; // edge_path[k] connects node_path[k] -> node_path[k+1]
+  int path_len;
+  Board board;
+  Board prev;
+  bool has_prev;
+  Move moves[UCI_MAX_LEGAL];
+  int num_moves;
+  int eval_slot;
+  uint8_t r0;
+  bool is_collision;
+};
+
+struct UciEngine {
+  UciConfig cfg;
+  std::vector<LowNode> nodes; // index 0 is dummy sentinel; valid nodes start at 1!
+  std::vector<Edge> edges;
+  std::vector<DagTTEntry> dag_tt;
+  uint32_t tt_gen = 1;
+  uint32_t root_idx = 1;
+
+  Board root_board;
+  Board prev_board;
+  bool has_prev = false;
+  uint64_t hash_hist[1024]{};
+  int hist_len = 0;
+
+  std::vector<CacheEntry> cache;
+  std::vector<PendingLeaf> pending[2];
+
+  uint64_t cache_hits = 0;
+  uint64_t cache_probes = 0;
+  uint64_t dag_hits = 0;
+  uint64_t forced_skips = 0;
+
+  UciEngine(const UciConfig& c) : cfg(c) {
+    T();
+    nodes.reserve(524288);
+    edges.reserve(2097152);
+    if (cfg.use_dag) dag_tt.resize(DAG_TT_SIZE);
+    if (cfg.use_cache) cache.resize(NN_CACHE_SIZE);
+    pending[0].reserve(512);
+    pending[1].reserve(512);
+    new_game();
+  }
+
+  inline uint32_t alloc_node(uint64_t h) {
+    uint32_t idx = (uint32_t)nodes.size();
+    nodes.emplace_back();
+    std::memset(&nodes[idx], 0, sizeof(LowNode));
+    nodes[idx].hash = h;
+    return idx;
+  }
+
+  inline uint32_t dag_lookup(uint64_t h) const {
+    if (!cfg.use_dag) return 0;
+    const DagTTEntry& e = dag_tt[h & DAG_TT_MASK];
+    if (e.gen == tt_gen && e.hash == h && e.node_idx > 0 && e.node_idx < nodes.size()) {
+      return e.node_idx;
+    }
+    return 0;
+  }
+
+  inline void dag_insert(uint64_t h, uint32_t idx) {
+    if (!cfg.use_dag) return;
+    DagTTEntry& e = dag_tt[h & DAG_TT_MASK];
+    e.hash = h;
+    e.node_idx = idx;
+    e.gen = tt_gen;
+  }
+
+  void clear_tree() {
+    nodes.clear();
+    edges.clear();
+    nodes.emplace_back(); // sentinel 0
+    std::memset(&nodes[0], 0, sizeof(LowNode));
+    edges.emplace_back(); // sentinel 0
+    std::memset(&edges[0], 0, sizeof(Edge));
+    ++tt_gen;
+    if (tt_gen == 0) {
+      std::memset(dag_tt.data(), 0, dag_tt.size() * sizeof(DagTTEntry));
+      tt_gen = 1;
+    }
+    root_idx = alloc_node(root_board.hash);
+    dag_insert(root_board.hash, root_idx);
+  }
+
+  void new_game() {
+    root_board.set_startpos();
+    has_prev = false;
+    hist_len = 1;
+    hash_hist[0] = root_board.hash;
+    clear_tree();
+    pending[0].clear();
+    pending[1].clear();
+    cache_hits = 0;
+    cache_probes = 0;
+    dag_hits = 0;
+    forced_skips = 0;
+  }
+
+  static Move parse_uci_move(const Board& b, const std::string& s) {
+    if (s.size() < 4) return Move();
+    int fr = (s[1] - '1') * 8 + (s[0] - 'a');
+    int to = (s[3] - '1') * 8 + (s[2] - 'a');
+    int pr = -1;
+    if (s.size() >= 5) {
+      char c = s[4];
+      if (c == 'n' || c == 'N') pr = 0;
+      else if (c == 'b' || c == 'B') pr = 1;
+      else if (c == 'r' || c == 'R') pr = 2;
+      else if (c == 'q' || c == 'Q') pr = 3;
+    }
+    Move legal[UCI_MAX_LEGAL];
+    int n = b.gen_legal(legal);
+    for (int i = 0; i < n; ++i) {
+      if (legal[i].from() == fr && legal[i].to() == to) {
+        if (legal[i].type() == MT_PROMO) {
+          if (legal[i].promo_idx() == pr) return legal[i];
+        } else if (pr == -1) {
+          return legal[i];
+        }
+      }
+    }
+    return Move();
+  }
+
+  uint32_t set_position(const char* fen, const char* moves_str) {
+    Board b;
+    if (!fen || std::strlen(fen) == 0 || std::strcmp(fen, "startpos") == 0) {
+      b.set_startpos();
+    } else {
+      b.set_fen(fen);
+    }
+    uint64_t new_hist[1024];
+    int new_hlen = 0;
+    new_hist[new_hlen++] = b.hash;
+
+    Board prev = b;
+    bool hp = false;
+    std::vector<Move> mv_list;
+    if (moves_str && std::strlen(moves_str) > 0) {
+      const char* p = moves_str;
+      while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) break;
+        const char* q = p;
+        while (*q && *q != ' ' && *q != '\t' && *q != '\r' && *q != '\n') ++q;
+        std::string tok(p, q - p);
+        p = q;
+        Move m = parse_uci_move(b, tok);
+        if (m.is_null()) break;
+        prev = b;
+        hp = true;
+        b.make_move(m);
+        mv_list.push_back(m);
+        if (new_hlen < 1020) new_hist[new_hlen++] = b.hash;
+      }
+    }
+
+    // Attempt exact tree/DAG reuse from previous root_board!
+    uint32_t reused = 0;
+    if (root_idx > 0 && root_idx < nodes.size() && nodes[root_idx].expanded && new_hlen >= hist_len) {
+      int diff = new_hlen - hist_len;
+      if (diff == 0 && b.hash == root_board.hash) {
+        reused = root_idx;
+      } else if ((diff == 1 || diff == 2) && (int)mv_list.size() >= diff &&
+                 new_hist[hist_len - 1] == root_board.hash) {
+        uint32_t cur = root_idx;
+        bool ok = true;
+        for (int step = diff; step >= 1; --step) {
+          Move target_m = mv_list[mv_list.size() - step];
+          const LowNode& u = nodes[cur];
+          if (!u.expanded || !u.first_edge) { ok = false; break; }
+          uint32_t found = 0;
+          for (uint16_t i = 0; i < u.num_edges; ++i) {
+            const Edge& e = edges[u.first_edge + i];
+            if (e.move_data == target_m.data && e.child_node > 0) {
+              found = e.child_node;
+              break;
+            }
+          }
+          if (!found) { ok = false; break; }
+          cur = found;
+        }
+        if (ok) reused = cur;
+      }
+    }
+    // Also check DAG TT directly if direct edge walk missed a transposition!
+    if (reused == 0 && cfg.use_dag && new_hlen >= hist_len && new_hlen - hist_len <= 2) {
+      uint32_t tt_n = dag_lookup(b.hash);
+      if (tt_n > 0 && nodes[tt_n].expanded && nodes[tt_n].term_state == 0 && nodes[tt_n].visits >= 2) {
+        reused = tt_n;
+      }
+    }
+
+    root_board = b;
+    prev_board = prev;
+    has_prev = hp;
+    hist_len = new_hlen;
+    std::memcpy(hash_hist, new_hist, new_hlen * sizeof(uint64_t));
+
+    if (reused > 0 && nodes[reused].expanded && nodes[reused].term_state == 0 &&
+        nodes[reused].visits >= 2 && nodes.size() < 4500000 && edges.size() < 24000000) {
+      root_idx = reused;
+    } else {
+      clear_tree();
+    }
+    return nodes[root_idx].visits;
+  }
+
+  int count_reps(uint64_t h, const uint64_t* tree_h, int tree_len) const {
+    int c = 0;
+    for (int i = hist_len - 1; i >= 0; --i) {
+      if (hash_hist[i] == h) ++c;
+    }
+    for (int i = 0; i < tree_len; ++i) {
+      if (tree_h[i] == h) ++c;
+    }
+    return c;
+  }
+
+  bool is_tree_rep(uint64_t h, const uint64_t* tree_h, int tree_len) const {
+    // 2-fold inside the search tree OR 3-fold including game history = draw!
+    for (int i = 0; i < tree_len; ++i) {
+      if (tree_h[i] == h) return true;
+    }
+    int hc = 0;
+    for (int i = hist_len - 1; i >= 0; --i) {
+      if (hash_hist[i] == h) {
+        if (++hc >= 2) return true;
+      }
+    }
+    return false;
+  }
+
+  inline float calc_unc_weight(float sig) const {
+    if (!cfg.use_unc_weight) return 1.0f;
+    float e = std::clamp(sig, 0.02f, 0.90f);
+    float ex = cfg.unc_slope * (e - cfg.unc_mid);
+    float sc = (ex < -20.0f) ? cfg.unc_scale : ((ex > 20.0f) ? 0.0f : cfg.unc_scale / (1.0f + std::exp(ex)));
+    return std::min(cfg.unc_cap, cfg.unc_base + sc);
+  }
+
+  inline float get_cpuct(uint32_t parent_n, bool is_root) const {
+    float base_c = is_root ? cfg.cpuct_root : cfg.cpuct;
+    return base_c + cfg.cpuct_factor * std::log(((float)parent_n + cfg.cpuct_base + 1.0f) / cfg.cpuct_base);
+  }
+
+  inline float node_q(const LowNode& nd) const {
+    if (cfg.soft_beta > 0.0f && nd.visits > 1 && nd.expanded && !nd.forced_single) {
+      return nd.q_soft;
+    }
+    return (nd.weight_sum > 0.0f) ? (nd.wl_sum / nd.weight_sum) : nd.q_leaf;
+  }
+
+  inline float node_unc(const LowNode& nd) const {
+    return (nd.weight_sum > 0.0f) ? (nd.unc_sum / nd.weight_sum) : (nd.err_leaf > 0.0f ? nd.err_leaf : 0.215f);
+  }
+
+  int select_edge(uint32_t u_idx, bool is_root) const {
+    const LowNode& u = nodes[u_idx];
+    uint32_t fe = u.first_edge;
+    int ne = u.num_edges;
+    if (ne <= 1) return 0;
+
+    // Fast path when F4b cert_beta == 0 (zero stack arrays, zero extra branch/exp overhead!)
+    if (cfg.cert_beta <= 0.0f) {
+      uint32_t local_n = 1;
+      float visited_p = 0.0f;
+      for (int i = 0; i < ne; ++i) {
+        const Edge& e = edges[fe + i];
+        uint32_t en = e.visits + e.in_flight;
+        local_n += en;
+        if (en > 0) visited_p += e.prior;
+      }
+      float sqrt_n = std::sqrt((float)local_n);
+      float c = get_cpuct(local_n, is_root);
+      float parent_q = node_q(u);
+      float fpu = parent_q - (is_root ? cfg.fpu_red_root : cfg.fpu_red) * std::sqrt(visited_p);
+      int best_i = 0;
+      float best_s = -1e9f;
+      for (int i = 0; i < ne; ++i) {
+        const Edge& e = edges[fe + i];
+        float q = fpu;
+        if (e.child_node > 0) {
+          const LowNode& ch = nodes[e.child_node];
+          if (ch.term_state == -1) q = 1.50f - 0.002f * (float)ch.mate_ply;
+          else if (ch.term_state == 1) q = -1.50f + 0.001f * (float)ch.mate_ply;
+          else if (ch.visits > 0) q = -node_q(ch);
+        }
+        uint32_t ns = e.visits + e.in_flight;
+        float s = q + c * e.prior * sqrt_n / (1.0f + (float)ns);
+        if (s > best_s) { best_s = s; best_i = i; }
+      }
+      return best_i;
+    }
+
+    // Sum edge visits + in_flight for exact local parent N (important in DAGs!)
+    uint32_t local_n = 1;
+    float visited_p = 0.0f;
+    float q_max_vis = -2.0f;
+    float cq_arr[UCI_MAX_LEGAL];
+    float p_scale[UCI_MAX_LEGAL];
+    for (int i = 0; i < ne; ++i) {
+      const Edge& e = edges[fe + i];
+      uint32_t en = e.visits + e.in_flight;
+      local_n += en;
+      if (en > 0) visited_p += e.prior;
+      p_scale[i] = 1.0f;
+      cq_arr[i] = -2.0f;
+      if (e.child_node > 0) {
+        const LowNode& ch = nodes[e.child_node];
+        if (ch.term_state == -1) {
+          cq_arr[i] = 1.50f - 0.002f * (float)ch.mate_ply;
+        } else if (ch.term_state == 1) {
+          cq_arr[i] = -1.50f + 0.001f * (float)ch.mate_ply;
+        } else if (ch.visits > 0) {
+          cq_arr[i] = -node_q(ch);
+          if (e.visits >= 4 && cq_arr[i] > q_max_vis) q_max_vis = cq_arr[i];
+        }
+      }
+    }
+
+    // F4b Certainty-Gated Prior Damping (c7_dag_cert_damp_f4b.patch, +17.4 Elo, +0.33 ply!)
+    if (cfg.cert_beta > 0.0f && local_n >= 16 && q_max_vis > -1.5f) {
+      float damped_mass = 0.0f;
+      for (int i = 0; i < ne; ++i) {
+        const Edge& e = edges[fe + i];
+        if (e.visits >= 4 && e.child_node > 0 && cq_arr[i] > -1.4f) {
+          float dq_eff = (q_max_vis - cq_arr[i]) - 0.02f;
+          if (dq_eff > 0.0f) {
+            float unc = std::clamp(node_unc(nodes[e.child_node]), 0.02f, 0.90f);
+            float sig_eff = std::sqrt((0.22f * 0.22f) / (float)e.visits + unc * unc);
+            float z = dq_eff / std::max(1e-4f, sig_eff);
+            float sc = 0.05f + 0.95f * std::exp(-cfg.cert_beta * z);
+            p_scale[i] = sc;
+            damped_mass += e.prior * (1.0f - sc);
+          }
+        }
+      }
+      float ren = std::min(2.50f, 1.0f / std::max(1e-6f, 1.0f - damped_mass));
+      if (ren > 1.0001f) {
+        for (int i = 0; i < ne; ++i) {
+          if (edges[fe + i].visits >= 4) p_scale[i] *= ren;
+        }
+      }
+    }
+
+    float sqrt_n = std::sqrt((float)local_n);
+    float c = get_cpuct(local_n, is_root);
+    float parent_q = node_q(u);
+    float fpu = parent_q - (is_root ? cfg.fpu_red_root : cfg.fpu_red) * std::sqrt(visited_p);
+
+    int best_i = 0;
+    float best_s = -1e9f;
+    for (int i = 0; i < ne; ++i) {
+      const Edge& e = edges[fe + i];
+      float q = (cq_arr[i] > -1.9f) ? cq_arr[i] : fpu;
+      uint32_t ns = e.visits + e.in_flight;
+      float ucb = c * (e.prior * p_scale[i]) * sqrt_n / (1.0f + (float)ns);
+      float s = q + ucb;
+      if (s > best_s) {
+        best_s = s;
+        best_i = i;
+      }
+    }
+    return best_i;
+  }
+
+  inline void update_soft_q(LowNode& nd) {
+    if (cfg.soft_beta <= 0.0f || !nd.expanded || nd.num_edges == 0) return;
+    uint32_t fe = nd.first_edge;
+    float best_q = -2.0f;
+    float cq[UCI_MAX_LEGAL];
+    uint32_t cn[UCI_MAX_LEGAL];
+    int ne = nd.num_edges;
+    bool any = false;
+    for (int i = 0; i < ne; ++i) {
+      const Edge& e = edges[fe + i];
+      if (e.child_node > 0 && nodes[e.child_node].visits > 0 && e.visits > 0) {
+        const LowNode& ch = nodes[e.child_node];
+        float q = (ch.term_state == -1) ? 1.0f : ((ch.term_state == 1) ? -1.0f : -node_q(ch));
+        cq[i] = q;
+        cn[i] = e.visits;
+        if (q > best_q) best_q = q;
+        any = true;
+      } else {
+        cn[i] = 0;
+        cq[i] = 0.0f;
+      }
+    }
+    if (!any) {
+      nd.q_soft = nd.q_leaf;
+      return;
+    }
+    float w_sum = 0.0f, wq_sum = 0.0f;
+    const float beta = cfg.soft_beta;
+    for (int i = 0; i < ne; ++i) {
+      if (cn[i] == 0) continue;
+      float w = (float)cn[i] * std::exp(beta * (cq[i] - best_q));
+      w_sum += w;
+      wq_sum += w * cq[i];
+    }
+    nd.q_soft = (nd.q_leaf + wq_sum) / (1.0f + w_sum);
+  }
+
+  void backprop(const uint32_t* node_path, const uint32_t* edge_path, int path_len,
+                float wl, float d, float w_unc, float leaf_sig, bool clear_vl) {
+    float v = wl;
+    for (int k = path_len - 1; k >= 0; --k) {
+      LowNode& nd = nodes[node_path[k]];
+      if (clear_vl && nd.in_flight > 0) nd.in_flight -= 1;
+
+      if (k < path_len - 1) {
+        Edge& e = edges[edge_path[k]];
+        if (clear_vl && e.in_flight > 0) e.in_flight -= 1;
+        e.visits += 1;
+
+        // Exact MCTS Proven Win/Loss Solver propagation
+        if (nd.expanded && nd.num_edges > 0) {
+          const LowNode& ch = nodes[node_path[k + 1]];
+          if (ch.term_state == -1) {
+            uint8_t cand_ply = (uint8_t)std::min<int>(250, (int)ch.mate_ply + 1);
+            if (nd.term_state != 1 || cand_ply < nd.mate_ply) {
+              nd.term_state = 1;
+              nd.mate_ply = cand_ply;
+            }
+            v = 1.0f;
+            d = 0.0f;
+            w_unc = cfg.use_unc_weight ? cfg.unc_cap : 1.0f;
+            leaf_sig = 0.02f;
+          } else if (ch.term_state == 1 && nd.term_state == 0) {
+            bool all_lose = true;
+            int max_ply = 0;
+            uint32_t fe = nd.first_edge;
+            for (uint16_t i = 0; i < nd.num_edges; ++i) {
+              uint32_t cn = edges[fe + i].child_node;
+              if (cn == 0 || nodes[cn].term_state != 1) { all_lose = false; break; }
+              if (nodes[cn].mate_ply > max_ply) max_ply = nodes[cn].mate_ply;
+            }
+            if (all_lose) {
+              nd.term_state = -1;
+              nd.mate_ply = (uint8_t)std::min<int>(250, max_ply + 1);
+              v = -1.0f;
+              d = 0.0f;
+              w_unc = cfg.use_unc_weight ? cfg.unc_cap : 1.0f;
+              leaf_sig = 0.02f;
+            }
+          }
+        }
+      }
+
+      int dd = (path_len - 1) - k;
+      float wk = (cfg.depth_alpha > 0.0f && dd > 0)
+                     ? (w_unc * (1.0f + cfg.depth_alpha * std::sqrt((float)dd)))
+                     : w_unc;
+      nd.visits += 1;
+      nd.weight_sum += wk;
+      nd.wl_sum += wk * v;
+      nd.wl_sq_sum += wk * v * v;
+      nd.d_sum += wk * d;
+      nd.unc_sum += wk * leaf_sig;
+      if (cfg.soft_beta > 0.0f && k < path_len - 1) {
+        update_soft_q(nd);
+      } else if (nd.visits == 1) {
+        nd.q_soft = v;
+      }
+      v = -v;
+    }
+  }
+
+  static bool has_mate_in_1(const Board& b) {
+    Move ms[UCI_MAX_LEGAL];
+    int n = b.gen_legal(ms);
+    for (int i = 0; i < n; ++i) {
+      if (b.gives_checkmate(ms[i])) return true;
+    }
+    return false;
+  }
+
+  void expand_node(uint32_t u_idx, const Board& b, const Move* moves, int nm,
+                   const float* probs, float wl, float mlh, float err_sig, bool check_m1) {
+    if (nodes[u_idx].expanded) return;
+    if (edges.size() + nm >= MAX_EDGES || nodes.size() + 2 >= MAX_LOW_NODES) return;
+
+    uint32_t fe = (uint32_t)edges.size();
+    edges.resize(fe + nm);
+    nodes[u_idx].first_edge = fe;
+    nodes[u_idx].num_edges = (uint16_t)nm;
+    nodes[u_idx].expanded = 1;
+    nodes[u_idx].q_leaf = wl;
+    nodes[u_idx].err_leaf = err_sig;
+    nodes[u_idx].q_soft = wl;
+    nodes[u_idx].mlh = mlh;
+
+    Color stm = b.stm;
+    bool found_mate = false;
+    float tw = cfg.use_unc_weight ? cfg.unc_cap : 1.0f;
+    for (int k = 0; k < nm; ++k) {
+      Edge& e = edges[fe + k];
+      e.child_node = 0;
+      e.visits = 0;
+      e.in_flight = 0;
+      e.move_data = moves[k].data;
+      e.lc0_idx = (int16_t)moves[k].to_lc0_idx(stm);
+      e.prior = probs[k];
+      if (check_m1 && !found_mate && b.gives_checkmate(moves[k])) {
+        Board nb = b;
+        nb.make_move(moves[k]);
+        uint32_t cn = alloc_node(nb.hash);
+        nodes[cn].term_state = -1;
+        nodes[cn].mate_ply = 0;
+        nodes[cn].visits = 1;
+        nodes[cn].weight_sum = tw;
+        nodes[cn].wl_sum = -tw;
+        nodes[cn].wl_sq_sum = tw;
+        nodes[cn].unc_sum = 0.02f * tw;
+        nodes[cn].q_leaf = -1.0f;
+        nodes[cn].err_leaf = 0.02f;
+        nodes[cn].q_soft = -1.0f;
+        edges[fe + k].child_node = cn;
+        edges[fe + k].visits = 1;
+        found_mate = true;
+      }
+    }
+    if (found_mate) {
+      nodes[u_idx].term_state = 1;
+      nodes[u_idx].mate_ply = 1;
+      nodes[u_idx].q_soft = 1.0f;
+      return;
+    }
+
+    // Pure-rules root tactical guard (<0.15ms, 0 NN evals):
+    // 1. Mark root moves that allow opponent Mate-in-1 as proven losses (avoid blunders!)
+    // 2. Detect forced check Mate-in-2 (checks with <=10 replies where every reply allows Mate-in-1!)
+    if (u_idx == root_idx && check_m1 && nodes.size() + nm + 4 < MAX_LOW_NODES) {
+      for (int k = 0; k < nm; ++k) {
+        Board nb = b;
+        nb.make_move(moves[k]);
+        Move om[UCI_MAX_LEGAL];
+        int onm = nb.gen_legal(om);
+        if (onm == 0) continue; // stalemate handled naturally
+        bool opp_has_m1 = false;
+        for (int j = 0; j < onm; ++j) {
+          if (nb.gives_checkmate(om[j])) { opp_has_m1 = true; break; }
+        }
+        if (opp_has_m1) {
+          uint32_t cn = alloc_node(nb.hash);
+          nodes[cn].term_state = 1;
+          nodes[cn].mate_ply = 1;
+          nodes[cn].visits = 1;
+          nodes[cn].weight_sum = tw;
+          nodes[cn].wl_sum = tw;
+          nodes[cn].wl_sq_sum = tw;
+          nodes[cn].unc_sum = 0.02f * tw;
+          nodes[cn].q_leaf = 1.0f;
+          nodes[cn].err_leaf = 0.02f;
+          nodes[cn].q_soft = 1.0f;
+          edges[fe + k].child_node = cn;
+          dag_insert(nb.hash, cn);
+          continue;
+        }
+        if (nb.in_check() && onm <= 10) {
+          bool all_m1 = true;
+          for (int j = 0; j < onm; ++j) {
+            Board nb2 = nb;
+            nb2.make_move(om[j]);
+            if (!has_mate_in_1(nb2)) { all_m1 = false; break; }
+          }
+          if (all_m1) {
+            uint32_t cn = alloc_node(nb.hash);
+            nodes[cn].term_state = -1;
+            nodes[cn].mate_ply = 2;
+            nodes[cn].visits = 1;
+            nodes[cn].weight_sum = tw;
+            nodes[cn].wl_sum = -tw;
+            nodes[cn].wl_sq_sum = tw;
+            nodes[cn].unc_sum = 0.02f * tw;
+            nodes[cn].q_leaf = -1.0f;
+            nodes[cn].err_leaf = 0.02f;
+            nodes[cn].q_soft = -1.0f;
+            edges[fe + k].child_node = cn;
+            edges[fe + k].visits = 1;
+            nodes[u_idx].term_state = 1;
+            nodes[u_idx].mate_ply = 3;
+            nodes[u_idx].q_soft = 1.0f;
+            dag_insert(nb.hash, cn);
+            return;
+          }
+        }
+      }
+    }
+  }
+
+  int gather_batch(int slot, int max_nodes_rem, PackedBoard* out_boards, uint16_t* out_legal_idx,
+                   uint16_t* out_legal_cnt) {
+    auto& pend = pending[slot & 1];
+    pend.clear();
+    int target_b = std::min(cfg.minibatch, std::max(1, max_nodes_rem));
+    int eval_cnt = 0;
+    int coll_cnt = 0;
+    int resolved_cnt = 0;
+    int catchup_cnt = 0;
+    int max_catchup = target_b * 2;
+
+    while (eval_cnt < target_b && coll_cnt < cfg.max_coll && (eval_cnt + resolved_cnt) < max_nodes_rem) {
+      uint32_t u = root_idx;
+      Board b = root_board;
+      Board prev = prev_board;
+      bool hp = has_prev;
+      uint64_t tree_h[128];
+      int tree_hlen = 0;
+
+      PendingLeaf pl{};
+      pl.path_len = 0;
+      pl.node_path[pl.path_len++] = u;
+
+      float tw = cfg.use_unc_weight ? cfg.unc_cap : 1.0f;
+      bool done_sim = false;
+      while (!done_sim) {
+        LowNode& nd = nodes[u];
+        if (nd.term_state != 0) {
+          float wl = (nd.term_state == 2) ? 0.0f : (float)nd.term_state;
+          float d  = (nd.term_state == 2) ? 1.0f : 0.0f;
+          backprop(pl.node_path, pl.edge_path, pl.path_len, wl, d, tw, 0.02f, false);
+          ++resolved_cnt;
+          done_sim = true;
+          break;
+        }
+        if (!nd.expanded) {
+          if (nd.in_flight > 0) {
+            for (int k = 0; k < pl.path_len; ++k) nodes[pl.node_path[k]].in_flight += 1;
+            for (int k = 0; k < pl.path_len - 1; ++k) edges[pl.edge_path[k]].in_flight += 1;
+            pl.is_collision = true;
+            pend.push_back(pl);
+            ++coll_cnt;
+            done_sim = true;
+            break;
+          }
+          bool is_perm_draw = (b.rule50 >= 100) || b.is_insufficient_material();
+          if (is_perm_draw) {
+            nd.term_state = 2;
+            backprop(pl.node_path, pl.edge_path, pl.path_len, 0.0f, 1.0f, tw, 0.02f, false);
+            ++resolved_cnt;
+            done_sim = true;
+            break;
+          }
+          int nm = b.gen_legal(pl.moves);
+          if (nm == 0) {
+            if (b.in_check()) {
+              nd.term_state = -1;
+              nd.mate_ply = 0;
+              backprop(pl.node_path, pl.edge_path, pl.path_len, -1.0f, 0.0f, tw, 0.02f, false);
+            } else {
+              nd.term_state = 2;
+              backprop(pl.node_path, pl.edge_path, pl.path_len, 0.0f, 1.0f, tw, 0.02f, false);
+            }
+            ++resolved_cnt;
+            done_sim = true;
+            break;
+          }
+          // Universal check-prefiltered Mate-in-1 resolution BEFORE GPU eval (0 GPU evals + 0 wasted edges!)
+          if (pl.path_len > 1) {
+            bool found_m1 = false;
+            for (int k = 0; k < nm; ++k) {
+              if (b.gives_checkmate(pl.moves[k])) { found_m1 = true; break; }
+            }
+            if (found_m1) {
+              nd.term_state = 1;
+              nd.mate_ply = 1;
+              nd.q_leaf = 1.0f;
+              nd.q_soft = 1.0f;
+              backprop(pl.node_path, pl.edge_path, pl.path_len, 1.0f, 0.0f, tw, 0.02f, false);
+              ++resolved_cnt;
+              done_sim = true;
+              break;
+            }
+          }
+          // Forced single-move (nm == 1) zero-NN pass-through inside tree (pure rules of chess!)
+          if (nm == 1 && pl.path_len > 1 && pl.path_len < 120 &&
+              edges.size() + 2 < MAX_EDGES && nodes.size() + 2 < MAX_LOW_NODES) {
+            float p1 = 1.0f;
+            expand_node(u, b, pl.moves, 1, &p1, 0.0f, 0.5f, 0.215f, true);
+            nodes[u].forced_single = 1;
+            ++forced_skips;
+            if (nodes[u].term_state == 1) {
+              backprop(pl.node_path, pl.edge_path, pl.path_len, 1.0f, 0.0f, tw, 0.02f, false);
+              ++resolved_cnt;
+              done_sim = true;
+              break;
+            }
+            // Fall through directly into expanded-node descent without GPU eval!
+          } else {
+            // Probe 1M-entry NNCache
+            if (cfg.use_cache && nm <= 128) {
+              ++cache_probes;
+              const CacheEntry& ce = cache[b.hash & NN_CACHE_MASK];
+              if (ce.valid && ce.hash == b.hash && ce.num_legal == nm) {
+                ++cache_hits;
+                float probs[128];
+                constexpr float inv65535 = 1.0f / 65535.0f;
+                for (int k = 0; k < nm; ++k) probs[k] = ce.q_probs[k] * inv65535;
+                expand_node(u, b, pl.moves, nm, probs, ce.wl, ce.mlh, ce.err_sig, pl.path_len == 1);
+                float eff_wl = (nodes[u].term_state == 1) ? 1.0f : ce.wl;
+                float eff_d  = (nodes[u].term_state == 1) ? 0.0f : ce.d;
+                float eff_sig = (nodes[u].term_state == 1) ? 0.02f : ce.err_sig;
+                float eff_w  = (nodes[u].term_state == 1) ? tw : calc_unc_weight(eff_sig);
+                backprop(pl.node_path, pl.edge_path, pl.path_len, eff_wl, eff_d, eff_w, eff_sig, false);
+                ++resolved_cnt;
+                done_sim = true;
+                break;
+              }
+            }
+            // Queue for GPU evaluation
+            for (int k = 0; k < pl.path_len; ++k) nodes[pl.node_path[k]].in_flight += 1;
+            for (int k = 0; k < pl.path_len - 1; ++k) edges[pl.edge_path[k]].in_flight += 1;
+            pl.board = b;
+            pl.prev = prev;
+            pl.has_prev = hp;
+            pl.num_moves = nm;
+            pl.eval_slot = eval_cnt;
+            pl.r0 = (count_reps(b.hash, tree_h, tree_hlen) >= 2) ? 1 : 0;
+            pl.is_collision = false;
+
+            pend.push_back(pl);
+            ++eval_cnt;
+            done_sim = true;
+            break;
+          }
+        }
+
+        // Expanded internal node -> select edge & descend (linking DAG LowNode on demand!)
+        int ei = select_edge(u, pl.path_len == 1);
+        uint32_t e_idx = nodes[u].first_edge + ei;
+        Move mv(edges[e_idx].move_data);
+        prev = b;
+        hp = true;
+        b.make_move(mv);
+
+        // Dynamic repetition check BEFORE linking/descending (prevents any DAG cycle!)
+        // At root (path_len==1), only 3-fold (count_reps>=2) is an immediate draw; link non-TT draw leaf!
+        // Inside tree (path_len>1), 2-fold within tree OR 3-fold overall is a draw!
+        bool hit_rep = (pl.path_len == 1)
+                           ? (count_reps(b.hash, tree_h, tree_hlen) >= 2)
+                           : is_tree_rep(b.hash, tree_h, tree_hlen);
+        if (hit_rep) {
+          if (pl.path_len == 1 && edges[e_idx].child_node == 0 && nodes.size() + 2 < MAX_LOW_NODES) {
+            uint32_t dn = alloc_node(b.hash);
+            nodes[dn].term_state = 2;
+            nodes[dn].visits = 1;
+            nodes[dn].weight_sum = tw;
+            nodes[dn].d_sum = tw;
+            nodes[dn].unc_sum = 0.02f * tw;
+            nodes[dn].err_leaf = 0.02f;
+            edges[e_idx].child_node = dn; // Non-TT root draw leaf so select_edge sees exact Q=0.0!
+          }
+          pl.edge_path[pl.path_len - 1] = e_idx;
+          edges[e_idx].visits += 1;
+          backprop(pl.node_path, pl.edge_path, pl.path_len, 0.0f, 1.0f, tw, 0.02f, false);
+          ++resolved_cnt;
+          done_sim = true;
+          break;
+        }
+        if (tree_hlen < 127) tree_h[tree_hlen++] = b.hash;
+
+        uint32_t next_u = edges[e_idx].child_node;
+        if (next_u == 0) {
+          // Check DAG transposition table first (share existing LowNode if non-cyclic!)
+          uint32_t tt_u = dag_lookup(b.hash);
+          if (tt_u > 0) {
+            bool on_path = false;
+            for (int k = 0; k < pl.path_len; ++k) {
+              if (pl.node_path[k] == tt_u) { on_path = true; break; }
+            }
+            if (!on_path) {
+              next_u = tt_u;
+              edges[e_idx].child_node = next_u;
+              ++dag_hits;
+            }
+          }
+          if (next_u == 0) {
+            if (nodes.size() + 2 >= MAX_LOW_NODES) {
+              backprop(pl.node_path, pl.edge_path, pl.path_len, 0.0f, 1.0f, 1.0f, 0.215f, false);
+              ++resolved_cnt;
+              done_sim = true;
+              break;
+            }
+            next_u = alloc_node(b.hash);
+            edges[e_idx].child_node = next_u;
+            dag_insert(b.hash, next_u);
+          }
+        }
+
+        pl.edge_path[pl.path_len - 1] = e_idx;
+        // dag_classic Transposition Catch-Up Backup (enabled when cfg.use_dag >= 2):
+        // If edge e_idx points to an already-searched transposed LowNode with more visits than e_idx,
+        // propagate its converged Q immediately with 0 GPU evals instead of re-descending!
+        if (cfg.use_dag >= 2 && catchup_cnt < max_catchup) {
+          const LowNode& ch = nodes[next_u];
+          if (ch.expanded && ch.term_state == 0 && ch.in_flight == 0 &&
+              ch.visits > edges[e_idx].visits + 4) {
+            float c_wl = -node_q(ch);
+            float c_d  = (ch.weight_sum > 0.0f) ? (ch.d_sum / ch.weight_sum) : 0.0f;
+            float c_sig = node_unc(ch);
+            float c_w = calc_unc_weight(c_sig);
+            edges[e_idx].visits += 1;
+            backprop(pl.node_path, pl.edge_path, pl.path_len, c_wl, c_d, c_w, c_sig, false);
+            ++resolved_cnt;
+            ++catchup_cnt;
+            done_sim = true;
+            break;
+          }
+        }
+        u = next_u;
+        if (pl.path_len < 127) {
+          pl.node_path[pl.path_len++] = u;
+        } else {
+          backprop(pl.node_path, pl.edge_path, pl.path_len, 0.0f, 1.0f, 1.0f, 0.215f, false);
+          ++resolved_cnt;
+          done_sim = true;
+        }
+      }
+    }
+    if (eval_cnt > 0) {
+      const int n_pend = (int)pend.size();
+      const bool do_tac = (cfg.compute_tac != 0);
+      #pragma omp parallel for num_threads(4) schedule(static) if (eval_cnt >= 32)
+      for (int idx = 0; idx < n_pend; ++idx) {
+        const PendingLeaf& p = pend[idx];
+        if (p.is_collision) continue;
+        int ei = p.eval_slot;
+        p.board.pack_lc0(out_boards[ei], p.has_prev ? &p.prev : nullptr, p.r0, 0, do_tac);
+        out_legal_cnt[ei] = (uint16_t)p.num_moves;
+        uint16_t* dst = out_legal_idx + (size_t)ei * UCI_MAX_LEGAL;
+        Color stm = p.board.stm;
+        for (int k = 0; k < p.num_moves; ++k) dst[k] = (uint16_t)p.moves[k].to_lc0_idx(stm);
+        uint16_t pv = (p.num_moves > 0) ? dst[0] : 0;
+        for (int k = p.num_moves; k < UCI_MAX_LEGAL; ++k) dst[k] = pv;
+      }
+    }
+    return eval_cnt;
+  }
+
+  void scatter_batch(int slot, int B, const float* legal_probs, const float* wdl_3,
+                     const float* mlh_1, const float* err_1) {
+    auto& pend = pending[slot & 1];
+    int b_idx = 0;
+    float tw = cfg.use_unc_weight ? cfg.unc_cap : 1.0f;
+    for (const auto& pl : pend) {
+      if (pl.is_collision) {
+        for (int k = 0; k < pl.path_len; ++k) {
+          if (nodes[pl.node_path[k]].in_flight > 0) nodes[pl.node_path[k]].in_flight -= 1;
+        }
+        for (int k = 0; k < pl.path_len - 1; ++k) {
+          if (edges[pl.edge_path[k]].in_flight > 0) edges[pl.edge_path[k]].in_flight -= 1;
+        }
+        continue;
+      }
+      if (b_idx >= B) break;
+      uint32_t leaf_u = pl.node_path[pl.path_len - 1];
+      const float* p_row = legal_probs + (size_t)b_idx * UCI_MAX_LEGAL;
+      const float* wdl = wdl_3 + (size_t)b_idx * 3;
+      float wl = wdl[0] - wdl[2];
+      float d  = wdl[1];
+      float mlh = mlh_1 ? mlh_1[b_idx] : 0.5f;
+      float err_sig = err_1 ? std::clamp(err_1[b_idx], 0.02f, 0.90f) : 0.215f;
+
+      bool is_root_leaf = (pl.path_len == 1);
+      expand_node(leaf_u, pl.board, pl.moves, pl.num_moves, p_row, wl, mlh, err_sig, is_root_leaf);
+      float eff_w = calc_unc_weight(err_sig);
+      if (nodes[leaf_u].term_state == 1) { wl = 1.0f; d = 0.0f; err_sig = 0.02f; eff_w = tw; }
+      backprop(pl.node_path, pl.edge_path, pl.path_len, wl, d, eff_w, err_sig, true);
+
+      if (cfg.use_cache && pl.num_moves <= 128) {
+        CacheEntry& ce = cache[pl.board.hash & NN_CACHE_MASK];
+        ce.hash = pl.board.hash;
+        ce.wl = wl;
+        ce.d = d;
+        ce.mlh = mlh;
+        ce.err_sig = err_sig;
+        ce.num_legal = (uint16_t)pl.num_moves;
+        ce.valid = 1;
+        for (int k = 0; k < pl.num_moves; ++k) {
+          ce.q_probs[k] = (uint16_t)std::clamp(p_row[k] * 65535.0f + 0.5f, 0.0f, 65535.0f);
+        }
+      }
+      ++b_idx;
+    }
+    pend.clear();
+  }
+
+  struct RootSummary {
+    uint32_t root_visits;
+    uint32_t n1;
+    uint32_t n2;
+    float q1;
+    float q2;
+    float d1;
+    float mlh;
+    int best_move_data;
+    int num_children;
+    int mate_move_data;
+  };
+
+  RootSummary get_root_summary() const {
+    RootSummary s{};
+    if (root_idx == 0 || root_idx >= nodes.size()) return s;
+    const LowNode& r = nodes[root_idx];
+    s.root_visits = r.visits;
+    s.mlh = r.mlh;
+    s.num_children = r.num_edges;
+    if (!r.expanded || r.num_edges == 0) return s;
+
+    uint32_t fe = r.first_edge;
+    int mate_i = -1;
+    int best_mate_ply = 999;
+    bool has_non_loss = false;
+    for (int i = 0; i < r.num_edges; ++i) {
+      uint32_t cn = edges[fe + i].child_node;
+      int8_t ts = cn > 0 ? nodes[cn].term_state : 0;
+      if (ts == -1 && nodes[cn].mate_ply < best_mate_ply) {
+        best_mate_ply = nodes[cn].mate_ply;
+        mate_i = i;
+      }
+      if (ts != 1) has_non_loss = true;
+    }
+    if (mate_i >= 0) {
+      s.mate_move_data = edges[fe + mate_i].move_data;
+    }
+
+    // Top-2 by root edge visits
+    int best1 = -1, best2 = -1;
+    for (int i = 0; i < r.num_edges; ++i) {
+      const Edge& e = edges[fe + i];
+      int8_t ts = e.child_node > 0 ? nodes[e.child_node].term_state : 0;
+      if (has_non_loss && ts == 1) continue;
+      if (best1 < 0) { best1 = i; continue; }
+      const Edge& b1 = edges[fe + best1];
+      bool better = false;
+      if (!has_non_loss) {
+        uint8_t mp_c = e.child_node > 0 ? nodes[e.child_node].mate_ply : 0;
+        uint8_t mp_b = b1.child_node > 0 ? nodes[b1.child_node].mate_ply : 0;
+        better = (mp_c > mp_b) || (mp_c == mp_b && e.visits > b1.visits);
+      } else {
+        float qc = (e.child_node > 0 && nodes[e.child_node].visits > 0) ? -node_q(nodes[e.child_node]) : -2.0f;
+        float qb = (b1.child_node > 0 && nodes[b1.child_node].visits > 0) ? -node_q(nodes[b1.child_node]) : -2.0f;
+        better = (e.visits > b1.visits) ||
+                 (e.visits == b1.visits && e.visits > 0 && qc > qb) ||
+                 (e.visits == 0 && b1.visits == 0 && e.prior > b1.prior);
+      }
+      if (better) {
+        best2 = best1;
+        best1 = i;
+      } else if (best2 < 0 || e.visits > edges[fe + best2].visits) {
+        best2 = i;
+      }
+    }
+    if (best1 < 0) best1 = 0;
+
+    int chosen = best1;
+    if (mate_i < 0 && has_non_loss && edges[fe + best1].visits >= 16) {
+      if (cfg.ro_q_weight > 0.0f) {
+        // Smooth Q_agg-LCB root readout (OpenBench #1388 winner!)
+        float best_sc = -1e9f;
+        for (int i = 0; i < r.num_edges; ++i) {
+          const Edge& e = edges[fe + i];
+          if (e.visits == 0 || e.child_node == 0) continue;
+          const LowNode& ch = nodes[e.child_node];
+          if (ch.term_state == 1) continue;
+          float q = -node_q(ch);
+          float wsum = std::max(1e-6f, ch.weight_sum);
+          float mean_w = ch.wl_sum / wsum;
+          float var = std::max(0.0f, ch.wl_sq_sum / wsum - mean_w * mean_w);
+          float se = std::sqrt(var / (float)std::max<uint32_t>(1, ch.visits));
+          float sc = std::log((float)e.visits + 0.5f) + cfg.ro_q_weight * (q - cfg.ro_lcb_k * se);
+          if (sc > best_sc) { best_sc = sc; chosen = i; }
+        }
+      } else if (edges[fe + best1].visits >= 32) {
+        const Edge& b1 = edges[fe + best1];
+        float q_best = (b1.child_node > 0 && nodes[b1.child_node].visits > 0) ? -node_q(nodes[b1.child_node]) : 0.0f;
+        uint32_t n_max = b1.visits;
+        for (int i = 0; i < r.num_edges; ++i) {
+          if (i == best1) continue;
+          const Edge& e = edges[fe + i];
+          if (e.visits == 0 || e.child_node == 0) continue;
+          const LowNode& ch = nodes[e.child_node];
+          if (ch.term_state == 1 || ch.visits == 0) continue;
+          float q_ch = -node_q(ch);
+          if ((e.visits >= (uint32_t)(0.80f * n_max) && q_ch > q_best + 0.005f) ||
+              (e.visits >= (uint32_t)(0.60f * n_max) && q_ch > q_best + 0.025f)) {
+            q_best = q_ch;
+            chosen = i;
+          }
+        }
+      }
+    }
+
+    const Edge& c1 = edges[fe + chosen];
+    s.best_move_data = (mate_i >= 0) ? s.mate_move_data : c1.move_data;
+    s.n1 = edges[fe + best1].visits;
+    if (mate_i >= 0) {
+      s.q1 = 0.999f;
+    } else if (c1.child_node > 0 && nodes[c1.child_node].visits > 0) {
+      s.q1 = -node_q(nodes[c1.child_node]);
+      s.d1 = nodes[c1.child_node].d_sum / std::max(1e-6f, nodes[c1.child_node].weight_sum);
+    } else {
+      s.q1 = node_q(r);
+    }
+    if (best2 >= 0) {
+      const Edge& c2 = edges[fe + best2];
+      s.n2 = c2.visits;
+      s.q2 = (c2.child_node > 0 && nodes[c2.child_node].visits > 0) ? -node_q(nodes[c2.child_node]) : (s.q1 - 0.1f);
+    }
+    return s;
+  }
+
+  void get_best_uci(char* out_str, int* out_cp, int* out_depth) const {
+    auto s = get_root_summary();
+    Move m((uint16_t)s.best_move_data);
+    std::string uci = m.uci();
+    std::strcpy(out_str, uci.c_str());
+    float q = std::clamp(s.q1, -0.999f, 0.999f);
+    *out_cp = (int)std::round(111.714640912 * std::tan(1.5620688421 * q));
+    *out_depth = (int)std::max(1.0, std::round(std::log2((double)std::max<uint32_t>(2, s.root_visits))));
+  }
+};
+
+} // namespace fast_rl
+
+extern "C" {
+
+using namespace fast_rl;
+
+void* uci_create(const UciConfig* cfg) { return new UciEngine(*cfg); }
+void uci_destroy(void* h) { delete static_cast<UciEngine*>(h); }
+void uci_newgame(void* h) { static_cast<UciEngine*>(h)->new_game(); }
+
+uint32_t uci_set_position(void* h, const char* fen, const char* moves_str) {
+  return static_cast<UciEngine*>(h)->set_position(fen, moves_str);
+}
+
+int uci_gather_batch(void* h, int slot, int max_nodes_rem, PackedBoard* out_boards,
+                     uint16_t* out_legal_idx, uint16_t* out_legal_cnt) {
+  return static_cast<UciEngine*>(h)->gather_batch(slot, max_nodes_rem, out_boards, out_legal_idx, out_legal_cnt);
+}
+
+void uci_scatter_batch(void* h, int slot, int B, const float* legal_probs, const float* wdl_3,
+                       const float* mlh_1, const float* err_1) {
+  static_cast<UciEngine*>(h)->scatter_batch(slot, B, legal_probs, wdl_3, mlh_1, err_1);
+}
+
+void uci_get_summary(void* h, uint32_t* out_u32, float* out_f32, int* out_i32) {
+  auto s = static_cast<UciEngine*>(h)->get_root_summary();
+  out_u32[0] = s.root_visits; out_u32[1] = s.n1; out_u32[2] = s.n2;
+  out_f32[0] = s.q1; out_f32[1] = s.q2; out_f32[2] = s.d1; out_f32[3] = s.mlh;
+  out_i32[0] = s.best_move_data; out_i32[1] = s.num_children; out_i32[2] = s.mate_move_data;
+}
+
+void uci_get_best(void* h, char* out_uci, int* out_cp, int* out_depth) {
+  static_cast<UciEngine*>(h)->get_best_uci(out_uci, out_cp, out_depth);
+}
+
+void uci_get_stats(void* h, uint64_t* out_u64) {
+  auto* e = static_cast<UciEngine*>(h);
+  out_u64[0] = e->cache_hits;
+  out_u64[1] = e->cache_probes;
+  out_u64[2] = e->dag_hits;
+  out_u64[3] = e->forced_skips;
+}
+
+} // extern "C"

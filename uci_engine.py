@@ -1,0 +1,567 @@
+#!/usr/bin/env python3
+"""Native Ultra-Fast CUDA-Graph DAG MCTS UCI Engine v4 (34p & 53p models).
+Upgrades in v4:
+  - True DAG Transposition-Shared LowNode Graph (dag_classic-style TT)
+  - Forced Single-Move (nm == 1) Zero-NN Pass-Through
+  - Universal Check-Prefiltered 1-Ply Mate Detection + Exact Minimax Mate Solver
+  - 2-Slot Async CPU/GPU Double-Buffering + 1M-entry Zobrist NNCache
+  - Exact OpenBench SPRT-B Adaptive Time Manager (init_log_pace=1.00, sp_tol=0.08)
+  - Optional Boltzmann SoftBackup (--soft-beta) + Q_agg-LCB (--ro-q-weight, --ro-lcb-k)
+  - Value (--vst) and Policy (--pst) Softmax Temperature Calibration
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import math
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from fp8_utils import convert_to_fp8_infer
+from model import BitboardUnpacker, build_model
+
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.allow_tf32 = True
+torch.backends.cudnn.benchmark = True
+
+UCI_MAX_LEGAL = 218
+PACKED_BYTES = 336
+
+
+class UciConfig(ctypes.Structure):
+    _fields_ = [
+        ("cpuct", ctypes.c_float),
+        ("cpuct_root", ctypes.c_float),
+        ("cpuct_base", ctypes.c_float),
+        ("cpuct_factor", ctypes.c_float),
+        ("fpu_red", ctypes.c_float),
+        ("fpu_red_root", ctypes.c_float),
+        ("soft_beta", ctypes.c_float),
+        ("ro_q_weight", ctypes.c_float),
+        ("ro_lcb_k", ctypes.c_float),
+        ("spf", ctypes.c_float),
+        ("minibatch", ctypes.c_int),
+        ("max_coll", ctypes.c_int),
+        ("use_cache", ctypes.c_int),
+        ("compute_tac", ctypes.c_int),
+        ("use_dag", ctypes.c_int),
+        ("use_unc_weight", ctypes.c_int),
+        ("unc_mid", ctypes.c_float),
+        ("unc_slope", ctypes.c_float),
+        ("unc_base", ctypes.c_float),
+        ("unc_scale", ctypes.c_float),
+        ("unc_cap", ctypes.c_float),
+        ("depth_alpha", ctypes.c_float),
+        ("cert_beta", ctypes.c_float),
+    ]
+
+
+def load_uci_lib() -> ctypes.CDLL:
+    lib = ctypes.CDLL(str(Path(__file__).parent / "cpp" / "libucimcts.so"))
+    lib.uci_create.argtypes = [ctypes.POINTER(UciConfig)]
+    lib.uci_create.restype = ctypes.c_void_p
+    lib.uci_destroy.argtypes = [ctypes.c_void_p]
+    lib.uci_newgame.argtypes = [ctypes.c_void_p]
+    lib.uci_set_position.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+    lib.uci_set_position.restype = ctypes.c_uint32
+    lib.uci_gather_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.uci_gather_batch.restype = ctypes.c_int
+    lib.uci_scatter_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.uci_get_summary.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.uci_get_best.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    lib.uci_get_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    return lib
+
+
+def fuse_conv_bn_inplace(mod: nn.Module) -> None:
+    """Bit-exact eval-time Conv2d + BatchNorm2d fusion for HybridConvAttnNet."""
+    def _fuse(conv: nn.Conv2d, bn: nn.BatchNorm2d) -> nn.Conv2d:
+        w = conv.weight.detach().float()
+        mean = bn.running_mean.float()
+        var = bn.running_var.float()
+        gamma = bn.weight.detach().float()
+        beta = bn.bias.detach().float()
+        scale = gamma / torch.sqrt(var + bn.eps)
+        new_c = nn.Conv2d(
+            conv.in_channels, conv.out_channels, conv.kernel_size,
+            stride=conv.stride, padding=conv.padding, groups=conv.groups, bias=True,
+        ).to(w.device)
+        new_c.weight.data.copy_((w * scale.view(-1, 1, 1, 1)).to(conv.weight.dtype))
+        new_c.bias.data.copy_((beta - mean * scale).to(conv.weight.dtype))
+        return new_c
+
+    if hasattr(mod, "stem") and isinstance(mod.stem, nn.Sequential) and len(mod.stem) >= 2:
+        if isinstance(mod.stem[0], nn.Conv2d) and isinstance(mod.stem[1], nn.BatchNorm2d):
+            mod.stem[0] = _fuse(mod.stem[0], mod.stem[1])
+            mod.stem[1] = nn.Identity()
+    if hasattr(mod, "convs"):
+        for blk in mod.convs:
+            for cname, bname in (("c1", "n1"), ("c2", "n2"), ("p1", "n1"), ("p3", "n3"), ("c3", "n3"), ("p4", "n4")):
+                if hasattr(blk, cname) and hasattr(blk, bname):
+                    c_m, b_m = getattr(blk, cname), getattr(blk, bname)
+                    if isinstance(c_m, nn.Conv2d) and isinstance(b_m, nn.BatchNorm2d):
+                        setattr(blk, cname, _fuse(c_m, b_m))
+                        setattr(blk, bname, nn.Identity())
+
+
+class FusedUciInfer(nn.Module):
+    def __init__(self, unpacker: BitboardUnpacker, core: nn.Module, is_nhwc: bool,
+                 inv_pst: float, inv_vst: float = 1.0, infer_dtype=torch.float16):
+        super().__init__()
+        self.unp = unpacker
+        self.core = core
+        self.nhwc = is_nhwc
+        self.inv_pst = inv_pst
+        self.inv_vst = inv_vst
+        self.infer_dtype = infer_dtype
+        self.has_full = hasattr(core, "forward_infer_full")
+        self.register_buffer("arange_leg", torch.arange(UCI_MAX_LEGAL, dtype=torch.int64).unsqueeze(0))
+
+    def forward(self, b_u8, leg_u16, leg_cnt_u16):
+        x = self.unp(b_u8, dtype=self.infer_dtype)
+        if self.nhwc:
+            x = x.to(memory_format=torch.channels_last)
+        if self.has_full:
+            pol, wdl_l, mlh, err = self.core.forward_infer_full(x)
+            err_sig = err.float().clamp_min(1e-4).sqrt().squeeze(-1)
+        else:
+            pol, wdl_l, mlh = self.core.forward_infer(x)
+            err_sig = torch.full((b_u8.shape[0],), 0.215, device=b_u8.device, dtype=torch.float32)
+        li = leg_u16.to(torch.int64)
+        lc = leg_cnt_u16.to(torch.int64).unsqueeze(1)
+        leg_logits = pol.float().gather(1, li) * self.inv_pst
+        leg_logits = leg_logits.masked_fill(self.arange_leg >= lc, -1e9)
+        leg_probs = F.softmax(leg_logits, dim=-1)
+        wdl_probs = F.softmax(wdl_l.float() * self.inv_vst, dim=-1)
+        return leg_probs, wdl_probs, mlh.float().squeeze(-1), err_sig
+
+
+class NativeUciRunner:
+    def __init__(self, ckpt_path: str, use_ema: bool = True, minibatch: int = 128,
+                 pst: float = 1.25, vst: float = 0.75, cpuct: float = 2.20,
+                 cpuct_root: float = 2.20, fpu_red: float = 0.20, fpu_red_root: float = 0.10,
+                 soft_beta: float = 0.0, ro_q_weight: float = 0.0, ro_lcb_k: float = 0.7,
+                 max_coll: int = 0, use_cache: bool = True, use_dag: bool = True,
+                 compile_graph: bool = True, async_pipe: bool = True,
+                 use_unc_weight: bool = False, depth_alpha: float = 0.35, cert_beta: float = 0.0,
+                 fp16: bool = False, fp8: bool = False, spf: float = 1.50, sp_min_frac: float = 0.38,
+                 tm_div: float = 15.5, tm_overhead: float = 45.0, sp_min_nodes: int = 14000, dag_mode: int = 1):
+        self.ckpt_path = ckpt_path
+        self.use_ema = use_ema
+        self.mb = minibatch
+        self.pst = pst
+        self.vst = vst
+        self.cpuct = cpuct
+        self.cpuct_root = cpuct_root
+        self.fpu_red = fpu_red
+        self.fpu_red_root = fpu_red_root
+        self.soft_beta = soft_beta
+        self.ro_q_weight = ro_q_weight
+        self.ro_lcb_k = ro_lcb_k
+        self.max_coll = max_coll if max_coll > 0 else (2 * minibatch)
+        self.use_cache = use_cache
+        self.use_dag = use_dag
+        self.dag_mode = dag_mode if use_dag else 0
+        self.compile_graph = compile_graph
+        self.async_pipe = async_pipe
+        self.use_unc_weight = use_unc_weight
+        self.depth_alpha = depth_alpha
+        self.cert_beta = cert_beta
+        self.fp16 = fp16
+        self.fp8 = fp8
+        self.spf = spf
+        self.sp_min_frac = sp_min_frac
+        self.tm_div = tm_div
+        self.tm_overhead = tm_overhead
+        self.sp_min_nodes = sp_min_nodes
+        self._ready = False
+        self.eng = None
+
+    def _ensure_ready(self):
+        if self._ready:
+            return
+        ckpt = torch.load(self.ckpt_path, map_location="cuda", weights_only=False)
+        args = ckpt.get("args", {})
+        arch = args.get("arch", "hybrid_6c2a_128")
+        in_c = int(args.get("in_c", 34))
+        is_nhwc = arch.startswith("hybrid")
+
+        state = ckpt["ema"] if (self.use_ema and "ema" in ckpt) else ckpt["model"]
+        if any("smol_uv" in k for k in state.keys()):
+            state = {k: v for k, v in state.items() if "smol_" not in k}
+            arch_clean = arch.replace("_smol", "")
+            if arch_clean == "hybrid_6c3a_160":
+                from model import HybridConvAttnNet
+                core = HybridConvAttnNet(in_c=in_c, c=160, n_conv=6, n_attn=3, heads=5, ffn=320, pol_d=64, smol_r=0, val_fc_d=192).cuda()
+            elif arch_clean == "hybrid_6c3a_128":
+                from model import HybridConvAttnNet
+                core = HybridConvAttnNet(in_c=in_c, c=128, n_conv=6, n_attn=3, heads=4, ffn=256, pol_d=64, smol_r=0, val_fc_d=192).cuda()
+            else:
+                core = build_model(arch_clean, in_c=in_c).cuda()
+            core.load_state_dict(state, strict=True)
+        else:
+            use_tac = bool(args.get("tac_aux", False)) or any("tac_head" in k for k in state.keys())
+            use_opp = bool(args.get("opp_aux", False)) or any("opp_q" in k for k in state.keys())
+            use_err = bool(args.get("err_head", False)) or any("err_head" in k for k in state.keys())
+            use_st = bool(args.get("st_val_aux", False)) or any("st_val_head" in k for k in state.keys())
+            core = build_model(arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp, use_err_head=use_err, use_st_val=use_st).cuda()
+            core.load_state_dict(state)
+        infer_dtype = torch.float16 if (self.fp16 and not self.fp8) else torch.bfloat16
+        has_err = bool(getattr(core, "use_err_head", False))
+        core = core.eval()
+        fuse_conv_bn_inplace(core)
+        core = core.to(infer_dtype).eval()
+        if is_nhwc:
+            core = core.to(memory_format=torch.channels_last)
+        if self.fp8:
+            convert_to_fp8_infer(core, out_dtype=infer_dtype)
+
+        unpacker = BitboardUnpacker(in_c=in_c).cuda()
+        fused = FusedUciInfer(unpacker, core, is_nhwc, 1.0 / self.pst, 1.0 / self.vst, infer_dtype=infer_dtype).cuda().eval()
+        self.infer = torch.compile(fused, mode="max-autotune") if self.compile_graph else fused
+        mb = self.mb
+
+        self.stream = torch.cuda.Stream()
+        self.events = [torch.cuda.Event(), torch.cuda.Event()]
+
+        self.h_b = [torch.empty((mb, PACKED_BYTES), dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+        self.h_li = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+        self.h_lc = [torch.empty((mb,), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+        self.h_lp = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+        self.h_wdl = [torch.empty((mb, 3), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+        self.h_mlh = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+        self.h_err = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+
+        self.d_b = [torch.empty((mb, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
+        self.d_li = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
+        self.d_lc = [torch.empty((mb,), dtype=torch.uint16, device="cuda") for _ in range(2)]
+
+        with torch.cuda.stream(self.stream), torch.no_grad():
+            for s in range(2):
+                self.d_b[s].zero_()
+                self.d_li[s].zero_()
+                self.d_lc[s].fill_(1)
+            for _ in range(5):
+                _ = self.infer(self.d_b[0], self.d_li[0], self.d_lc[0])
+            self.stream.synchronize()
+
+        self.lib = load_uci_lib()
+        cfg = UciConfig(
+            cpuct=self.cpuct, cpuct_root=self.cpuct_root, cpuct_base=38739.0, cpuct_factor=3.894,
+            fpu_red=self.fpu_red, fpu_red_root=self.fpu_red_root,
+            soft_beta=self.soft_beta, ro_q_weight=self.ro_q_weight, ro_lcb_k=self.ro_lcb_k,
+            spf=1.33, minibatch=mb, max_coll=self.max_coll,
+            use_cache=1 if self.use_cache else 0,
+            compute_tac=1 if in_c == 53 else 0,
+            use_dag=self.dag_mode,
+            use_unc_weight=1 if (self.use_unc_weight and has_err) else 0,
+            unc_mid=0.215, unc_slope=25.0, unc_base=0.54, unc_scale=0.65, unc_cap=1.22,
+            depth_alpha=self.depth_alpha,
+            cert_beta=self.cert_beta,
+        )
+        self.eng = self.lib.uci_create(ctypes.byref(cfg))
+        self.stm_white = True
+        self.log_pace = 1.00  # Exact OpenBench SPRT-B init_log_pace!
+        self.summary_u32 = (ctypes.c_uint32 * 3)()
+        self.summary_f32 = (ctypes.c_float * 4)()
+        self.summary_i32 = (ctypes.c_int * 3)()
+        self._ready = True
+
+    def _launch_gpu(self, slot: int, B: int):
+        if B < self.mb:
+            self.h_b[slot][B:self.mb] = self.h_b[slot][0]
+            self.h_li[slot][B:self.mb] = self.h_li[slot][0]
+            self.h_lc[slot][B:self.mb] = self.h_lc[slot][0]
+        with torch.cuda.stream(self.stream), torch.no_grad():
+            self.d_b[slot].copy_(self.h_b[slot], non_blocking=True)
+            self.d_li[slot].copy_(self.h_li[slot], non_blocking=True)
+            self.d_lc[slot].copy_(self.h_lc[slot], non_blocking=True)
+            lp, wdl, mlh, err_sig = self.infer(self.d_b[slot], self.d_li[slot], self.d_lc[slot])
+            self.h_lp[slot][:B].copy_(lp[:B], non_blocking=True)
+            self.h_wdl[slot][:B].copy_(wdl[:B], non_blocking=True)
+            self.h_mlh[slot][:B].copy_(mlh[:B], non_blocking=True)
+            self.h_err[slot][:B].copy_(err_sig[:B], non_blocking=True)
+            self.events[slot].record(self.stream)
+
+    def _finish_slot(self, slot: int, B: int):
+        self.events[slot].synchronize()
+        self.lib.uci_scatter_batch(
+            self.eng, slot, B,
+            self.h_lp[slot].data_ptr(), self.h_wdl[slot].data_ptr(),
+            self.h_mlh[slot].data_ptr(), self.h_err[slot].data_ptr(),
+        )
+
+    def _summary(self):
+        self.lib.uci_get_summary(self.eng, self.summary_u32, self.summary_f32, self.summary_i32)
+        return (
+            int(self.summary_u32[0]), int(self.summary_u32[1]), int(self.summary_u32[2]),
+            float(self.summary_f32[0]), float(self.summary_f32[1]), float(self.summary_f32[2]), float(self.summary_f32[3]),
+            int(self.summary_i32[0]), int(self.summary_i32[1]), int(self.summary_i32[2]),
+        )
+
+    def search(self, max_nodes: int = 0, movetime_ms: int = 0, wtime: int = 0, btime: int = 0,
+               winc: int = 0, binc: int = 0):
+        t0 = time.perf_counter()
+        init_sum = self._summary()
+        init_v = init_sum[0]
+        init_q1 = init_sum[3]
+        init_best = init_sum[7]
+
+        timed = (max_nodes <= 0)
+        if movetime_ms > 0:
+            base_ms = float(max(5, movetime_ms - 40))
+            hard_ms = base_ms
+            adaptive = False
+        elif timed:
+            rem = float(wtime if self.stm_white else btime)
+            inc = float(winc if self.stm_white else binc)
+            overhead = self.tm_overhead
+            usable = max(10.0, rem - overhead)
+            base_ms = usable / self.tm_div + 0.90 * inc
+            base_ms = min(base_ms, usable * 0.42)
+            hard_ms = min(usable * 0.50, base_ms * 2.40)
+            adaptive = True
+        else:
+            base_ms = 1e9
+            hard_ms = 1e9
+            adaptive = False
+
+        target_ms = base_ms
+        last_best = init_best if init_v >= 64 else -1
+        flips = 0
+        # Minimum verification window (32% of base_ms, >=45ms) prevents premature reused-tree blunders!
+        sp_tol_ms = max(45.0, self.sp_min_frac * base_ms)
+
+        use_async = (self.async_pipe and timed)
+        inflight_slot = -1
+        inflight_B = 0
+        cur_slot = 0
+
+        try:
+            while True:
+                if max_nodes > 0:
+                    total_v = self._summary()[0]
+                    if max_nodes == 1 and total_v >= 1:
+                        break
+                    rem_n = max_nodes - total_v
+                    if rem_n <= 0:
+                        break
+                    batch_lim = min(self.mb, rem_n)
+                else:
+                    batch_lim = self.mb
+
+                B = self.lib.uci_gather_batch(
+                    self.eng, cur_slot, batch_lim,
+                    self.h_b[cur_slot].data_ptr(), self.h_li[cur_slot].data_ptr(), self.h_lc[cur_slot].data_ptr(),
+                )
+
+                if use_async:
+                    if B > 0:
+                        self._launch_gpu(cur_slot, B)
+                    if inflight_slot >= 0:
+                        self._finish_slot(inflight_slot, inflight_B)
+                        inflight_slot = -1
+                        inflight_B = 0
+                    if B > 0:
+                        inflight_slot = cur_slot
+                        inflight_B = B
+                        cur_slot ^= 1
+                    else:
+                        self.lib.uci_scatter_batch(
+                            self.eng, cur_slot, 0,
+                            self.h_lp[cur_slot].data_ptr(), self.h_wdl[cur_slot].data_ptr(),
+                            self.h_mlh[cur_slot].data_ptr(), self.h_err[cur_slot].data_ptr(),
+                        )
+                else:
+                    if B > 0:
+                        self._launch_gpu(0, B)
+                        self._finish_slot(0, B)
+                    else:
+                        self.lib.uci_scatter_batch(
+                            self.eng, 0, 0,
+                            self.h_lp[0].data_ptr(), self.h_wdl[0].data_ptr(),
+                            self.h_mlh[0].data_ptr(), self.h_err[0].data_ptr(),
+                        )
+
+                el_ms = (time.perf_counter() - t0) * 1000.0
+                root_v, n1, n2, q1, q2, d1, mlh, best_m, nc, mate_m = self._summary()
+
+                if nc == 1 or (mate_m != 0 and root_v >= 2):
+                    break
+                if max_nodes > 0:
+                    if root_v >= max_nodes:
+                        break
+                    continue
+
+                if best_m != last_best and last_best != -1 and root_v > init_v + 256:
+                    flips += 1
+                last_best = best_m
+
+                if el_ms >= hard_ms:
+                    break
+
+                if adaptive and el_ms >= sp_tol_ms and root_v >= 64:
+                    ratio = n2 / max(1.0, float(n1))
+                    q_gap = max(0.0, q1 - q2)
+                    q_drop = max(0.0, init_q1 - q1) if init_v >= 64 else 0.0
+                    # SPRT-B difficulty + tactical-surprise extension
+                    diff = 0.70 + 1.15 * min(1.0, ratio / 0.55) + 0.45 * math.exp(-q_gap / 0.035) + 0.25 * min(2, flips)
+                    if q_drop > 0.03:
+                        diff += min(0.60, 4.0 * q_drop)
+                    diff *= (1.0 - 0.35 * q1 * q1)
+                    diff = max(0.55, min(2.35, diff))
+                    pace_mult = math.exp(0.20 * (self.log_pace - 1.00))
+                    target_ms = min(hard_ms, base_ms * diff * pace_mult)
+
+                    if el_ms >= target_ms:
+                        break
+
+                    # Fixed SmartPruning: never double-shrink against reused tree; require >=8000 new nodes
+                    if self.spf > 0.0:
+                        new_v = root_v - init_v
+                        nps_est = max(10000.0, (new_v / max(1e-4, el_ms / 1000.0)))
+                        sp_budget_ms = max(target_ms, 0.90 * base_ms)
+                        rem_ms = max(0.0, sp_budget_ms - el_ms)
+                        rem_nodes_est = nps_est * (rem_ms / 1000.0)
+                        q_safe = (q_drop < 0.025) and (q_gap > 0.03)
+                        if new_v >= self.sp_min_nodes and q_safe and n1 - n2 > rem_nodes_est / self.spf and n1 >= 64:
+                            break
+        finally:
+            if inflight_slot >= 0:
+                self._finish_slot(inflight_slot, inflight_B)
+                inflight_slot = -1
+
+        el_s = max(1e-4, time.perf_counter() - t0)
+        if timed and adaptive and base_ms > 1.0:
+            used_ratio = (el_s * 1000.0) / base_ms
+            self.log_pace = max(0.3, min(2.0, self.log_pace - 0.12 * math.log(max(0.2, min(3.0, used_ratio)))))
+
+        out_uci = ctypes.create_string_buffer(16)
+        out_cp = ctypes.c_int(0)
+        out_depth = ctypes.c_int(1)
+        self.lib.uci_get_best(self.eng, out_uci, ctypes.byref(out_cp), ctypes.byref(out_depth))
+        root_v = self._summary()[0]
+        nps = int(max(1, root_v - init_v) / el_s)
+        mv = out_uci.value.decode()
+        print(f"info depth {out_depth.value} nodes {root_v} nps {nps} time {int(el_s*1000)} score cp {out_cp.value} pv {mv}", flush=True)
+        print(f"bestmove {mv}", flush=True)
+
+    def run_uci(self):
+        for raw in sys.stdin:
+            line = raw.strip()
+            if not line:
+                continue
+            parts = line.split()
+            cmd = parts[0]
+            if cmd == "uci":
+                print("id name FastLc0RL-NativeCUDA-v5-DAG", flush=True)
+                print("id author FastLc0RL", flush=True)
+                print("uciok", flush=True)
+            elif cmd == "isready":
+                self._ensure_ready()
+                print("readyok", flush=True)
+            elif cmd == "ucinewgame":
+                self._ensure_ready()
+                self.lib.uci_newgame(self.eng)
+                self.log_pace = 1.00
+            elif cmd == "position":
+                self._ensure_ready()
+                fen = "startpos"
+                moves = ""
+                if "moves" in parts:
+                    mi = parts.index("moves")
+                    moves = " ".join(parts[mi + 1:])
+                    head = parts[1:mi]
+                else:
+                    head = parts[1:]
+                if head and head[0] == "fen":
+                    fen = " ".join(head[1:])
+                elif head and head[0] == "startpos":
+                    fen = "startpos"
+                if fen == "startpos":
+                    start_w = True
+                else:
+                    ftoks = fen.split()
+                    start_w = (len(ftoks) < 2 or ftoks[1] == "w")
+                n_mv = len(moves.split()) if moves else 0
+                self.stm_white = start_w if (n_mv % 2 == 0) else (not start_w)
+                self.lib.uci_set_position(self.eng, fen.encode(), moves.encode())
+            elif cmd == "go":
+                kw = {}
+                i = 1
+                while i < len(parts):
+                    k = parts[i]
+                    if k in ("nodes", "movetime", "wtime", "btime", "winc", "binc") and i + 1 < len(parts):
+                        kw[k] = int(parts[i + 1])
+                        i += 2
+                    else:
+                        i += 1
+                self.search(
+                    max_nodes=kw.get("nodes", 0),
+                    movetime_ms=kw.get("movetime", 0),
+                    wtime=kw.get("wtime", 0),
+                    btime=kw.get("btime", 0),
+                    winc=kw.get("winc", 0),
+                    binc=kw.get("binc", 0),
+                )
+            elif cmd == "quit":
+                break
+        if self.eng:
+            self.lib.uci_destroy(self.eng)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--latest", action="store_true")
+    ap.add_argument("--minibatch", type=int, default=128)
+    ap.add_argument("--max-coll", type=int, default=0)
+    ap.add_argument("--pst", type=float, default=1.25)
+    ap.add_argument("--vst", type=float, default=0.75)
+    ap.add_argument("--cpuct", type=float, default=2.20)
+    ap.add_argument("--cpuct-root", type=float, default=2.20)
+    ap.add_argument("--fpu-red", type=float, default=0.20)
+    ap.add_argument("--fpu-red-root", type=float, default=0.10)
+    ap.add_argument("--soft-beta", type=float, default=0.0)
+    ap.add_argument("--ro-q-weight", type=float, default=0.0)
+    ap.add_argument("--ro-lcb-k", type=float, default=0.7)
+    ap.add_argument("--unc-weight", action="store_true")
+    ap.add_argument("--no-unc-weight", action="store_true")
+    ap.add_argument("--depth-alpha", type=float, default=0.35)
+    ap.add_argument("--cert-beta", type=float, default=0.0)
+    ap.add_argument("--bf16", action="store_true")
+    ap.add_argument("--fp16", action="store_true")
+    ap.add_argument("--fp8", action="store_true")
+    ap.add_argument("--spf", type=float, default=1.50)
+    ap.add_argument("--sp-min-frac", type=float, default=0.38)
+    ap.add_argument("--sp-min-nodes", type=int, default=14000)
+    ap.add_argument("--tm-div", type=float, default=15.5)
+    ap.add_argument("--tm-overhead", type=float, default=45.0)
+    ap.add_argument("--dag-mode", type=int, default=1, help="0=tree, 1=DAG, 2=DAG+catchup")
+    ap.add_argument("--no-cache", action="store_true")
+    ap.add_argument("--no-dag", action="store_true")
+    ap.add_argument("--no-async", action="store_true")
+    args = ap.parse_args()
+    runner = NativeUciRunner(
+        args.ckpt, use_ema=(not args.latest), minibatch=args.minibatch,
+        pst=args.pst, vst=args.vst, cpuct=args.cpuct, cpuct_root=args.cpuct_root,
+        fpu_red=args.fpu_red, fpu_red_root=args.fpu_red_root,
+        soft_beta=args.soft_beta, ro_q_weight=args.ro_q_weight,
+        ro_lcb_k=args.ro_lcb_k, max_coll=args.max_coll,
+        use_cache=(not args.no_cache), use_dag=(not args.no_dag), async_pipe=(not args.no_async),
+        use_unc_weight=(args.unc_weight and not args.no_unc_weight), depth_alpha=args.depth_alpha,
+        cert_beta=args.cert_beta, fp16=(args.fp16 and not args.bf16), fp8=args.fp8,
+        spf=args.spf, sp_min_frac=args.sp_min_frac,
+        tm_div=args.tm_div, tm_overhead=args.tm_overhead, sp_min_nodes=args.sp_min_nodes,
+        dag_mode=args.dag_mode,
+    )
+    runner.run_uci()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,17 @@
+# Build artifacts & compiled libraries
+*.so
+cpp/test_chess
+__pycache__/
+*.py[cod]
+
+# Training runs, checkpoints, logs, and downloaded eval tools
+runs/
+eval_logs/
+third_party/
+*.pt
+*.pb.gz
+*.pgn.tmp
+
+# Decompressed FEN pool (gzipped version is tracked in curations/positions_v2.fen.gz)
+curations/positions_v2.fen
+curations/positions.fen

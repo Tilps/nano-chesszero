@@ -1,0 +1,5 @@
+torch>=2.5.0
+numpy>=1.26.0
+python-chess>=1.999
+# Optional (only needed if exporting to Lc0 .pb.gz ONNX format):
+# onnx>=1.16.0
