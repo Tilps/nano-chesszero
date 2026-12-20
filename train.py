@@ -739,7 +739,7 @@ def main():
     ap.add_argument("--window-scale", type=float, default=12.0, help="KataGo growing window coefficient")
     ap.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
     ap.add_argument("--lr-muon", type=float, default=0.015)
-    ap.add_argument("--wd-muon", type=float, default=0.04, help="Decoupled weight decay on Muon trunk matrices (prevents weight explosion)")
+    ap.add_argument("--wd-muon", type=float, default=0.004, help="Decoupled weight decay on Muon trunk matrices (prevents weight explosion without over-regularizing)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--no-swa-reset", action="store_true")

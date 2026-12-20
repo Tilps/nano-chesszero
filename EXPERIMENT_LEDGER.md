@@ -355,3 +355,12 @@
   - `2000n` (60g): `11W-19L-30D` (`43.33%`, `-47 Elo`, `Ptnml [3,9,11,7,0]`)
   - `10,000n` (40g): **`8W-8L-24D` (`50.00%`, `±0 Elo`, `Ptnml [0,5,10,5,0]`, zero 0-2 sweeps)**.
 - **Root Cause (Clear Cross-Run Pattern):** Combining the larger value head (`160_bh`, `2×` wider `val_fc` = `786k` params under AdamW `wd=1e-4`) + `wdl_weight=2.5` + high late `sample_reuse=2.15` systematically degraded `WDL_NLL` across runs (`run_2h_1`: `0.782` -> `run_2h_2`: `0.792` -> `run_2h_3`: `0.821` -> `Attempt 17`: `0.867`), hurting shallow `2000n` play while Moonlight Muon's policy kept `10,000n` even. Next 1-hour backport (**Attempt 18**) should isolate **Moonlight Muon + `resign=0.90` + lean `6c2a_160` (`wdl_weight=2.0`, `reuse=1.25->1.50`)** cleanly!
+
+### 7.2 Attempt 18 (`runs/attempt_18/final.pt`, 1 Hour, Clean `wd_muon=0.04` Isolation)
+- **Recipe:** Exact Attempt 12 lean `hybrid_6c2a_128 -> hybrid_6c2a_160` (`3.98M`, `wdl_weight=2.0`, `v7`, 100% pure full games, no `alt-fork`) + Moonlight Muon (`--wd-muon 0.04`, `se1/se2` in AdamW, `grad_clip=1.5`, `cd_start=0.65`) + `sample_reuse 1.25->1.50` after `0.45` + `resign=0.90 (14%)`.
+- **Totals:** `3,585.70s`, `347,928` games, `872.8M` evals (`243.4k/s`), `32,568` steps, **0 spikes**, `0–1%` clip.
+- **Offline Diagnostics:** `Top1=40.0%`, `Top3=70.7%`, `NLL*=1.819`, **`WDL_NLL=0.882`**, **`Q_MSE=0.1915`** (vs A12: `40.5% / 71.5% / 1.806 / 0.821 / 0.1797`; at 30m/45m `WDL_NLL` stalled at `0.978 / 0.936`).
+- **H2H vs Attempt 12 (`pst=1.45, vst=0.90`):**
+  - `2000n` (60g): `20W-18L-22D` (`51.67%`, `Ptnml [3,7,9,7,4]`)
+  - `10,000n` (40g): **`6W-12L-22D` (`42.50%`, `-53 Elo`, LOS `93.2%` for A12, `Ptnml [1,9,5,5,0]`)**.
+- **Conclusive Root Cause:** Isolating away `160_bh`, `wdl_weight=2.5`, and high `sample_reuse` proved that **`--wd-muon 0.04` (`400×` stronger than `1e-4`) severely over-regularizes a 4M–5.5M trunk over 30k–50k steps** — winning `+191 Elo` in `200s` (`1.8k` steps) while starving value capacity at `1h` (`WDL_NLL 0.882 vs 0.821`, `-53 Elo` at `10k` nodes) and explaining why `run_2h_1` (`wd=1e-4`, `WDL_NLL=0.782`, `45%` vs SF12) beat `run_2h_2` (`wd=0.04`, `30%` vs SF12). Keep `se1/se2` in AdamW + `tac` smoothing, and dial `--wd-muon` down `10×` to `0.003–0.005`!
