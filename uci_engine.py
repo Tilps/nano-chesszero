@@ -75,6 +75,7 @@ def load_uci_lib() -> ctypes.CDLL:
     lib.uci_get_summary.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     lib.uci_get_best.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
     lib.uci_get_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.uci_get_stats_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     return lib
 
 
@@ -150,7 +151,8 @@ class NativeUciRunner:
                  compile_graph: bool = True, async_pipe: bool = True,
                  use_unc_weight: bool = False, depth_alpha: float = 0.35, cert_beta: float = 0.0,
                  fp16: bool = False, fp8: bool = False, spf: float = 1.50, sp_min_frac: float = 0.38,
-                 tm_div: float = 15.5, tm_overhead: float = 45.0, sp_min_nodes: int = 14000, dag_mode: int = 1):
+                 tm_div: float = 15.5, tm_overhead: float = 45.0, sp_min_nodes: int = 14000,
+                 dag_mode: int = 1, telemetry: bool = False):
         self.ckpt_path = ckpt_path
         self.use_ema = use_ema
         self.mb = minibatch
@@ -179,6 +181,7 @@ class NativeUciRunner:
         self.tm_div = tm_div
         self.tm_overhead = tm_overhead
         self.sp_min_nodes = sp_min_nodes
+        self.telemetry = telemetry
         self._ready = False
         self.eng = None
 
@@ -223,7 +226,7 @@ class NativeUciRunner:
 
         unpacker = BitboardUnpacker(in_c=in_c).cuda()
         fused = FusedUciInfer(unpacker, core, is_nhwc, 1.0 / self.pst, 1.0 / self.vst, infer_dtype=infer_dtype).cuda().eval()
-        self.infer = torch.compile(fused, mode="max-autotune") if self.compile_graph else fused
+        self.infer = torch.compile(fused, mode="max-autotune-no-cudagraphs") if self.compile_graph else fused
         mb = self.mb
 
         self.stream = torch.cuda.Stream()
@@ -241,14 +244,32 @@ class NativeUciRunner:
         self.d_li = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
         self.d_lc = [torch.empty((mb,), dtype=torch.uint16, device="cuda") for _ in range(2)]
 
+        self.graphs = [None, None]
         with torch.cuda.stream(self.stream), torch.no_grad():
             for s in range(2):
+                self.h_b[s].zero_()
+                self.h_li[s].zero_()
+                self.h_lc[s].fill_(1)
                 self.d_b[s].zero_()
                 self.d_li[s].zero_()
                 self.d_lc[s].fill_(1)
             for _ in range(5):
                 _ = self.infer(self.d_b[0], self.d_li[0], self.d_lc[0])
             self.stream.synchronize()
+            if self.compile_graph:
+                for s in range(2):
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=self.stream):
+                        self.d_b[s].copy_(self.h_b[s], non_blocking=True)
+                        self.d_li[s].copy_(self.h_li[s], non_blocking=True)
+                        self.d_lc[s].copy_(self.h_lc[s], non_blocking=True)
+                        lp, wdl, mlh, err_sig = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
+                        self.h_lp[s].copy_(lp, non_blocking=True)
+                        self.h_wdl[s].copy_(wdl, non_blocking=True)
+                        self.h_mlh[s].copy_(mlh, non_blocking=True)
+                        self.h_err[s].copy_(err_sig, non_blocking=True)
+                    self.graphs[s] = g
+                self.stream.synchronize()
 
         self.lib = load_uci_lib()
         cfg = UciConfig(
@@ -270,13 +291,16 @@ class NativeUciRunner:
         self.summary_u32 = (ctypes.c_uint32 * 3)()
         self.summary_f32 = (ctypes.c_float * 4)()
         self.summary_i32 = (ctypes.c_int * 3)()
+        self.stats_u64 = (ctypes.c_uint64 * 10)()
         self._ready = True
 
     def _launch_gpu(self, slot: int, B: int):
-        if B < self.mb:
-            self.h_b[slot][B:self.mb] = self.h_b[slot][0]
-            self.h_li[slot][B:self.mb] = self.h_li[slot][0]
-            self.h_lc[slot][B:self.mb] = self.h_lc[slot][0]
+        g = self.graphs[slot]
+        if g is not None:
+            with torch.cuda.stream(self.stream):
+                g.replay()
+                self.events[slot].record(self.stream)
+            return
         with torch.cuda.stream(self.stream), torch.no_grad():
             self.d_b[slot].copy_(self.h_b[slot], non_blocking=True)
             self.d_li[slot].copy_(self.h_li[slot], non_blocking=True)
@@ -289,6 +313,19 @@ class NativeUciRunner:
             self.events[slot].record(self.stream)
 
     def _finish_slot(self, slot: int, B: int):
+        if self.telemetry:
+            tw0 = time.perf_counter()
+            self.events[slot].synchronize()
+            tw1 = time.perf_counter()
+            self.lib.uci_scatter_batch(
+                self.eng, slot, B,
+                self.h_lp[slot].data_ptr(), self.h_wdl[slot].data_ptr(),
+                self.h_mlh[slot].data_ptr(), self.h_err[slot].data_ptr(),
+            )
+            tw2 = time.perf_counter()
+            self._t_gpuw += (tw1 - tw0)
+            self._t_scat += (tw2 - tw1)
+            return
         self.events[slot].synchronize()
         self.lib.uci_scatter_batch(
             self.eng, slot, B,
@@ -307,6 +344,13 @@ class NativeUciRunner:
     def search(self, max_nodes: int = 0, movetime_ms: int = 0, wtime: int = 0, btime: int = 0,
                winc: int = 0, binc: int = 0):
         t0 = time.perf_counter()
+        if self.telemetry:
+            self.lib.uci_get_stats_ex(self.eng, self.stats_u64)
+            st0 = [int(self.stats_u64[k]) for k in range(10)]
+            self._t_gath = 0.0
+            self._t_gpuw = 0.0
+            self._t_scat = 0.0
+            smart_pruned = 0
         init_sum = self._summary()
         init_v = init_sum[0]
         init_q1 = init_sum[3]
@@ -355,10 +399,14 @@ class NativeUciRunner:
                 else:
                     batch_lim = self.mb
 
+                if self.telemetry:
+                    tg0 = time.perf_counter()
                 B = self.lib.uci_gather_batch(
                     self.eng, cur_slot, batch_lim,
                     self.h_b[cur_slot].data_ptr(), self.h_li[cur_slot].data_ptr(), self.h_lc[cur_slot].data_ptr(),
                 )
+                if self.telemetry:
+                    self._t_gath += (time.perf_counter() - tg0)
 
                 if use_async:
                     if B > 0:
@@ -430,6 +478,8 @@ class NativeUciRunner:
                         rem_nodes_est = nps_est * (rem_ms / 1000.0)
                         q_safe = (q_drop < 0.025) and (q_gap > 0.03)
                         if new_v >= self.sp_min_nodes and q_safe and n1 - n2 > rem_nodes_est / self.spf and n1 >= 64:
+                            if self.telemetry:
+                                smart_pruned = 1
                             break
         finally:
             if inflight_slot >= 0:
@@ -449,6 +499,22 @@ class NativeUciRunner:
         nps = int(max(1, root_v - init_v) / el_s)
         mv = out_uci.value.decode()
         print(f"info depth {out_depth.value} nodes {root_v} nps {nps} time {int(el_s*1000)} score cp {out_cp.value} pv {mv}", flush=True)
+        if self.telemetry:
+            self.lib.uci_get_stats_ex(self.eng, self.stats_u64)
+            st1 = [int(self.stats_u64[k]) for k in range(10)]
+            d = [st1[k] - st0[k] for k in range(10)]
+            nb = max(1, d[4])
+            fill = 100.0 * d[5] / (nb * self.mb)
+            coll_b = d[6] / nb
+            avg_d = d[8] / max(1, d[9])
+            reuse = 100.0 * init_v / max(1, root_v)
+            ch_pct = 100.0 * d[0] / max(1, d[1])
+            print(
+                f"info string tel batches={d[4]} fill={fill:.1f}% coll/b={coll_b:.1f} depth={avg_d:.1f} "
+                f"reuse={reuse:.1f}% cache={ch_pct:.1f}% dag={d[2]} fskip={d[3]} sp={smart_pruned} "
+                f"ms(g={self._t_gath*1000:.1f} w={self._t_gpuw*1000:.1f} s={self._t_scat*1000:.1f})",
+                flush=True,
+            )
         print(f"bestmove {mv}", flush=True)
 
     def run_uci(self):
@@ -546,6 +612,7 @@ def main():
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--no-dag", action="store_true")
     ap.add_argument("--no-async", action="store_true")
+    ap.add_argument("--telemetry", action="store_true")
     args = ap.parse_args()
     runner = NativeUciRunner(
         args.ckpt, use_ema=(not args.latest), minibatch=args.minibatch,
@@ -558,7 +625,7 @@ def main():
         cert_beta=args.cert_beta, fp16=(args.fp16 and not args.bf16), fp8=args.fp8,
         spf=args.spf, sp_min_frac=args.sp_min_frac,
         tm_div=args.tm_div, tm_overhead=args.tm_overhead, sp_min_nodes=args.sp_min_nodes,
-        dag_mode=args.dag_mode,
+        dag_mode=args.dag_mode, telemetry=args.telemetry,
     )
     runner.run_uci()
 

@@ -142,6 +142,12 @@ struct UciEngine {
   uint64_t cache_probes = 0;
   uint64_t dag_hits = 0;
   uint64_t forced_skips = 0;
+  uint64_t batches_total = 0;
+  uint64_t evals_total = 0;
+  uint64_t coll_total = 0;
+  uint64_t resolved_total = 0;
+  uint64_t path_len_sum = 0;
+  uint64_t path_cnt = 0;
 
   UciEngine(const UciConfig& c) : cfg(c) {
     T();
@@ -207,6 +213,12 @@ struct UciEngine {
     cache_probes = 0;
     dag_hits = 0;
     forced_skips = 0;
+    batches_total = 0;
+    evals_total = 0;
+    coll_total = 0;
+    resolved_total = 0;
+    path_len_sum = 0;
+    path_cnt = 0;
   }
 
   static Move parse_uci_move(const Board& b, const std::string& s) {
@@ -839,6 +851,8 @@ struct UciEngine {
             pl.is_collision = false;
 
             keep_pl = true;
+            path_len_sum += (uint64_t)pl.path_len;
+            ++path_cnt;
             ++eval_cnt;
             done_sim = true;
             break;
@@ -954,7 +968,19 @@ struct UciEngine {
         uint16_t pv = (p.num_moves > 0) ? dst[0] : 0;
         for (int k = p.num_moves; k < UCI_MAX_LEGAL; ++k) dst[k] = pv;
       }
+      if (eval_cnt < cfg.minibatch) {
+        for (int ei = eval_cnt; ei < cfg.minibatch; ++ei) {
+          out_boards[ei] = out_boards[0];
+          out_legal_cnt[ei] = out_legal_cnt[0];
+          std::memcpy(out_legal_idx + (size_t)ei * UCI_MAX_LEGAL, out_legal_idx,
+                      UCI_MAX_LEGAL * sizeof(uint16_t));
+        }
+      }
     }
+    ++batches_total;
+    evals_total += (uint64_t)eval_cnt;
+    coll_total += (uint64_t)coll_cnt;
+    resolved_total += (uint64_t)resolved_cnt;
     return eval_cnt;
   }
 
@@ -1183,6 +1209,20 @@ void uci_get_stats(void* h, uint64_t* out_u64) {
   out_u64[1] = e->cache_probes;
   out_u64[2] = e->dag_hits;
   out_u64[3] = e->forced_skips;
+}
+
+void uci_get_stats_ex(void* h, uint64_t* out_u64) {
+  auto* e = static_cast<UciEngine*>(h);
+  out_u64[0] = e->cache_hits;
+  out_u64[1] = e->cache_probes;
+  out_u64[2] = e->dag_hits;
+  out_u64[3] = e->forced_skips;
+  out_u64[4] = e->batches_total;
+  out_u64[5] = e->evals_total;
+  out_u64[6] = e->coll_total;
+  out_u64[7] = e->resolved_total;
+  out_u64[8] = e->path_len_sum;
+  out_u64[9] = e->path_cnt;
 }
 
 } // extern "C"

@@ -253,3 +253,48 @@
 4. **`UCI v8` Zero-Copy Optimization & Deep-Search `pst` Scaling Reversal:**
    - Replaced `PendingLeaf` per-sim zero-init/copy with in-place `pend.emplace_back()`, pre-multiplied `c_sqrt`, and fast small-`N` log in [uci_mcts.cpp](cpp/uci_mcts.cpp).
    - **Important calibration lesson:** On Attempt 12 (`T_pol*=2.51`), `pst=1.85–1.90` beat `1.45` by `+96 Elo` (`LOS 99.65%`) at `2000n`, **yet reversed to `-89 Elo` (`3-8-9`, LOS `97.5%`) at `10,000n`** and dropped `45.0% -> 35.0%` vs `Stockfish 12 NNUE` at `8+0.08` (pooled 40g vs SF12 NNUE: `8-16-16`, `40.0%`, zero 0-2 sweeps). Shallow `2000n` trees favor higher `pst` to compensate for limited exploration, whereas `10k–50k`-node searches peak at `pst=1.45–1.55, vst=0.90`.
+
+
+---
+
+## Phase 5 — Instrumentation, Blunder Autopsy, UCI v9 & Reuse/Fork Findings (Attempts 15–16)
+
+### 5.1 Zero-Overhead Telemetry & 100-Game Blunder Autopsy (`scripts/analyze_games.py`)
+- Added zero-overhead selfplay & training telemetry to `cpp/mcts_selfplay.cpp` & `train.py` (`false_res_pct` on calibration games, draw breakdown `rep/50/insuf/stale/maxply`, `KL(pi||p)`, `dQ=|soft_wl-q_leaf|`, `pol_ent`, `grad_norm`, `clip_pct`, `eff_reuse`, and wall-time split `sel/gw/bp/tr/sync`), plus `--telemetry` (`uci_get_stats_ex`) in `cpp/uci_mcts.cpp` & `uci_engine.py`.
+- Created `REVISITABLE_IDEAS.md` separating high-confidence rejections from low-sample/confounded ideas.
+- **100-game Attempt 12 PGN Autopsy (`a12_v7_vs_sf11_60g + 20g + a12_v7_vs_sf12_20g`, `25W-25L-50D`):**
+  - **Endgame is NOT the bottleneck:** `0/25` losses started in the endgame (`0.42%` blunder rate, `Q_MSE_sf=0.0509`, `SF_T1=43.2%, SF_T5=86.3%`).
+  - **Middlegame (`13–24pc`) is #1:** `3.4×` the blunder rate (`1.42%`), `2×` `Q_MSE_sf` (`0.1030`), optimistic bias `+0.118`, and `82%` (`33/40`) of worst blunders had raw NN value still near `0.00` right after blundering (`45%` missed SF best move in Top-3).
+  - **Opening time burn:** Moves 1–10 spent `487ms` avg (`322ms` p50) vs SF's `297ms` (`209ms` p50), leaving moves 21–35 at `100ms` p50 (`48%` of worst blunders happened under `<120ms`).
+
+### 5.2 UCI v9 Raw Dual-Slot CUDAGraph & GPU Roofline Telemetry
+- Replaced `torch.compile(..., mode="max-autotune")` per-batch Python trampoline with `max-autotune-no-cudagraphs` + explicit dual-slot `torch.cuda.CUDAGraph()` replay in `uci_engine.py` (with C++ batch padding in `cpp/uci_mcts.cpp`), cutting Python dispatch overhead from `114.5ms -> 42.1ms` per `310ms` move (`-63%`).
+- **Telemetry proved GPU (not CPU `gather_batch`) is the bottleneck** (`w` rose `29ms -> 103ms`, `g=131ms + s=34ms = 165ms < 270ms` GPU), saving us from unnecessary multi-threaded CPU gather complexity.
+- `fp16_mb192` reached `229k` NPS (`+11%`) and `fp16_mb256` `236k` NPS (`+15%`), **but a 60-game uncontended `4+0.04` TC match** (`--tm-div 24.0 --minibatch 192 --fp16` vs `--tm-div 15.5 --minibatch 128`, BF16) finished **`13W-15L-32D` (`48.33%`, `Ptnml [0,7,18,5,0]`)**: `mb=192`'s `2.3×` higher collision rate (`30.8` vs `13.6`) offset its `+11%` NPS gain, and adaptive `log_pace` damped `tm_div`. Kept `mb=128` + Raw Dual-Slot CUDAGraph as default.
+- Selfplay GPU roofline benchmark on `hybrid_6c2a_160`: `BF16` and `FP16` at `B=1024 (G=2048)` both hit **`~323k evals/s`** (`B=1536` `327k`, `B=2048` `306k`), proving `train.py` (`259k` end-to-end) already runs at **80% of bare-metal GPU roofline**.
+
+### 5.3 Attempt 15 (`runs/attempt_15/final.pt`, 1 Hour, Annealed Counterfactual Forking + Full Telemetry)
+- **Recipe:** Attempt 12 (`128 -> 160`, `3.98M`, `v7`, `sample_reuse=1.25`) + spike-free `--grow-lr-scale 0.74 --grad-clip 1.0` + annealed `--fork-p 0.35 --alt-fork-p 0.80 --fork-start 0.06 --fork-end 0.72`.
+- **Totals:** `3,585.55s`, `376,969` games, `965.4M` evals (`269.3k/s`, all-time record for `128->160`), `33,711` steps, **zero LR spikes** (`gn=1.08->0.94`, `clip=17%->9%`).
+- **Telemetry discoveries:**
+  - `false_res_pct = 0.56–0.67%` (super conservative resign calibration at `|Q|>=0.93`, 5 plies).
+  - Late `C=160` wall-time split: `gw=69%`, **`tr=12%`** (GPU training barely used!), `sel=3%`, `bp=4%`, while `KL(pi||p)=0.757` stayed high through minute 60.
+- **Offline Diagnostics (1,257 independent SF11/12 moves):** All-time policy & WDL records: **`Top1=41.2%`, `Top3=72.9%`, `Top5=86.2%`, `Rank=3.05`, `NLL*=1.767`, `WDL_NLL=0.810`, `ECE=0.022`** (vs A12: `40.5% / 71.5% / 85.1% / 3.17 / 1.806 / 0.821 / 0.026`).
+- **Evaluations:**
+  - H2H vs Attempt 12 (`2000n`, 60g): `16W-18L-26D` (`48.33%`, `Ptnml [3,9,6,11,1]`).
+  - H2H vs Attempt 12 (`10,000n`, 40g): **`9W-8L-23D` (`51.25%`, `Ptnml [0,3,13,4,0]`, zero 0-2 sweeps)**. Pooled 100g: `49.50%`.
+  - Uncontended `8+0.08` vs 1-core **Stockfish 11** (40g, `UCI v9`): **`14W-15L-11D` (`48.75%`, `-9 Elo`, `Ptnml [0,7,8,4,1]`, `0` forfeits)** — matches Attempt 12 (`49.17%`).
+  - Uncontended `8+0.08` vs 1-core **Stockfish 12 NNUE** (40g, `UCI v9`): **`1W-25L-14D` (`20.0%`, `Ptnml [5,14,1,0,0]`, `0` forfeits)** — whereas **Attempt 12 (`UCI v9`, 20g)** scored **`1W-7L-12D` (`35.0%`, `Ptnml [0,6,4,0,0]`, zero 0-2 sweeps; 60g pooled vs SF12 NNUE: `9W-23L-28D = 38.33%`, `-83 Elo`, ZERO 0-2 sweeps!)**.
+  - **Key Finding (Opening-Volume Dilution from Long `alt-fork`):** Autopsy proved `35%` midgame `alt-fork` through `frac=0.72` starved opening-game volume (`opening Mist >= 0.12` jumped `4.8% -> 7.4%` vs SF12, `Bias` shifted `-0.035 -> +0.032`, causing `19/25` gradual positional losses to NNUE) even while winning `+112 Elo` in `200s` probes and tying vs handcrafted SF11. Keep `alt-fork` strictly early-bootstrap (`0.06..0.25`) or off in 1h+ runs!
+
+### 5.4 `sample_reuse` & Joint Policy+Value KL Surprise Probes (`P0, P1, P1B, P2`) + Attempt 16
+- **`200s` Probes (`hybrid_6c2a_128`, 60g `2000n` H2H):**
+  - `p1_reuse22_sw35` (`sample_reuse=2.25`, joint Policy+Value KL `surprise_weight=0.35`) vs `p0_base` (`reuse=1.25, sw=0.0`): **`37W-12L-11D` (`70.83%`, `+154 Elo`, LOS `100.00%`, `Ptnml [1,1,11,6,11]`)**!
+  - `p1` (`sw=0.35`) vs `p1b` (`reuse=2.25, sw=0.0`): `27W-26L-7D` (`50.83%`, `+6 Elo`, `-14%` jitter, half bias) -> `sample_reuse=2.25` drove almost all of the `+154 Elo` early boost.
+  - `p2_v11deep` (`N: 16->24->40->64->96`, `resign=0.90/12%`) vs `p1`: `23W-25L-12D` (`48.33%`), verified `false_res = 0.0–1.1%` at `resign=0.90` and much lower `Q_MSE` (`0.2514` vs `0.2687`), though 17% fewer steps in `200s`.
+- **Attempt 16 (`runs/attempt_16/final.pt`, 1 Hour):**
+  - **Recipe:** `128 -> 160` (`grow_frac=0.30`), `v7`, `--sample-reuse 2.40 --surprise-weight 0.30 --sp-resign-thresh 0.90` + annealed `alt-fork`.
+  - **Totals:** `3,585.51s`, `52,765` steps (`+57%`), `313,347` games (`-17%`), `808.7M` evals (`225.6k/s`), `false_res ~0.6%`.
+  - **Result:** Lost **`14W-23L-23D` (`42.50%`, `-53 Elo`, `Ptnml [4,9,9,8,0]`)** to Attempt 12 at `2000n` (`60g`); offline `NLL*=1.826, WDL_NLL=0.845`.
+  - **Root Cause Caught Immediately by New Telemetry:** Joint `--surprise-weight 0.30` + flat `sample_reuse=2.40` (50% train time in early `N=16..24` phase!) at unchanged `lr_muon=0.025` caused **`clip_pct = 50–85%` and 4 massive gradient explosions (`gn = 3.62, 24.78, 7.17, 8.65`)**, damaging early calibration (`ckpt_15m Bias=-0.197`) and costing 63k games.
+  - **Actionable Lesson:** Use **`--surprise-weight 0.0`** and **late-only dynamic `sample_reuse`** (`1.25` early while `tr=38–42%`, ramping to `1.8–2.0` ONLY after growth when `tr` drops to `12%`!), plus `resign=0.90` (`0.6%` false-resign verified!).

@@ -90,6 +90,19 @@ class SelfPlayStats(ctypes.Structure):
         ("full_moves", ctypes.c_uint64),
         ("samples_pushed", ctypes.c_uint64),
         ("samples_dropped", ctypes.c_uint64),
+        ("games_draw_rep", ctypes.c_uint64),
+        ("games_draw_50", ctypes.c_uint64),
+        ("games_draw_insuf", ctypes.c_uint64),
+        ("games_draw_stale", ctypes.c_uint64),
+        ("games_fork", ctypes.c_uint64),
+        ("games_alt_fork", ctypes.c_uint64),
+        ("resign_cal_trig", ctypes.c_uint64),
+        ("resign_cal_false", ctypes.c_uint64),
+        ("cache_hits", ctypes.c_uint64),
+        ("kl_count", ctypes.c_uint64),
+        ("kl_pi_p_sum", ctypes.c_double),
+        ("q_shift_sum", ctypes.c_double),
+        ("pol_ent_sum", ctypes.c_double),
     ]
 
 
@@ -425,6 +438,20 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 16, 128, 0.35, 6, args.td_lambda)
 
+    if args.schedule == "v11_deep":
+        # Deeper middlegame tactical search (N: 16 -> 24 -> 40 -> 64 -> 96) + calibrated resign from 0.12
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.14:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.42:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 40, 40, args.p_full, 8, args.td_lambda)
+        elif frac < 0.70:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 64, 64, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 6, args.td_lambda)
+
     if args.schedule == "v7":
         # High-volume fresh-game schedule (N: 16 -> 24 -> 32 -> 48 -> 64 -> ~50% more unique games/hr!)
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -584,7 +611,15 @@ def compute_loss(
     # 2. Main WDL cross-entropy
     log_w = F.log_softmax(out["wdl"].float(), dim=-1)
     wdl_per = -(wdl_target * log_w).sum(dim=-1)
-    loss_wdl = wdl_per.mean() if sw is None else ((wdl_per * sw).sum() / sw.sum().clamp_min(1.0))
+    if surprise_alpha > 0.0:
+        with torch.no_grad():
+            ent_w = -(wdl_target * wdl_target.clamp_min(1e-7).log()).sum(dim=-1)
+            wkl = (wdl_per.detach() - ent_w).clamp_min(0.0)
+            wkl_mean = wkl.mean().clamp_min(1e-4)
+            sw_v = (1.0 - surprise_alpha) + surprise_alpha * (wkl / wkl_mean).clamp(0.35, 3.0)
+        loss_wdl = (wdl_per * sw_v).sum() / sw_v.sum().clamp_min(1.0)
+    else:
+        loss_wdl = wdl_per.mean()
 
     # 3. MLH Huber loss
     loss_mlh = F.smooth_l1_loss(out["mlh"].float(), mlh_target, beta=0.1)
@@ -691,7 +726,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10_pcr", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10_pcr", "v11_deep", "pcr1"])
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--save-every", type=float, default=900.0)
@@ -901,8 +936,18 @@ def main():
     swa_reset_done = args.no_swa_reset
     t_sp_acc = 0.0
     t_tr_acc = 0.0
+    t_sel_acc = 0.0
+    t_gpuw_acc = 0.0
+    t_bp_acc = 0.0
+    t_pop_acc = 0.0
+    t_sync_acc = 0.0
     loss_acc_gpu = torch.zeros(8, device="cuda", dtype=torch.float32)
+    gn_acc_gpu = torch.zeros(2, device="cuda", dtype=torch.float32)  # [sum_grad_norm, clip_count]
     loss_cnt = 0
+    cur_lr_s = 1.0
+    prev_st = SelfPlayStats()
+    prev_steps = 0
+    prev_samples = 0
     metrics_log = []
 
     def get_combined_stats():
@@ -922,6 +967,19 @@ def main():
             tot.full_moves += s.full_moves
             tot.samples_pushed += s.samples_pushed
             tot.samples_dropped += s.samples_dropped
+            tot.games_draw_rep += s.games_draw_rep
+            tot.games_draw_50 += s.games_draw_50
+            tot.games_draw_insuf += s.games_draw_insuf
+            tot.games_draw_stale += s.games_draw_stale
+            tot.games_fork += s.games_fork
+            tot.games_alt_fork += s.games_alt_fork
+            tot.resign_cal_trig += s.resign_cal_trig
+            tot.resign_cal_false += s.resign_cal_false
+            tot.cache_hits += s.cache_hits
+            tot.kl_count += s.kl_count
+            tot.kl_pi_p_sum += s.kl_pi_p_sum
+            tot.q_shift_sum += s.q_shift_sum
+            tot.pol_ent_sum += s.pol_ent_sum
         return tot
 
     try:
@@ -994,10 +1052,12 @@ def main():
             # ---- A. 2-Bank Ping-Pong Async Self-Play Burst (16 half-waves = ~12k evals) ----
             t0 = time.perf_counter()
             # Prime bank 0
+            ts0 = t0
             B_prev = lib.sp_step_select(
                 engs[0], h_boards[0].data_ptr(), h_legal_idx[0].data_ptr(),
                 h_legal_cnt[0].data_ptr(), h_game_ids[0].data_ptr(),
             )
+            t_sel_acc += time.perf_counter() - ts0
             if B_prev > 0:
                 launch_sp_gpu(0, B_prev)
             prev_slot = 0
@@ -1005,34 +1065,45 @@ def main():
             for w_idx in range(1, 16):
                 cur_slot = w_idx & 1
                 # CPU selects leaves for cur_slot WHILE GPU evaluates prev_slot!
+                ts0 = time.perf_counter()
                 B_cur = lib.sp_step_select(
                     engs[cur_slot], h_boards[cur_slot].data_ptr(), h_legal_idx[cur_slot].data_ptr(),
                     h_legal_cnt[cur_slot].data_ptr(), h_game_ids[cur_slot].data_ptr(),
                 )
+                t_sel_acc += time.perf_counter() - ts0
                 # Wait for prev_slot GPU eval, then immediately launch cur_slot on GPU!
                 if B_prev > 0:
+                    tw0 = time.perf_counter()
                     sp_events[prev_slot].synchronize()
+                    t_gpuw_acc += time.perf_counter() - tw0
                 if B_cur > 0:
                     launch_sp_gpu(cur_slot, B_cur)
                 # CPU backprops prev_slot WHILE GPU evaluates cur_slot!
                 if B_prev > 0:
+                    tb0 = time.perf_counter()
                     lib.sp_step_backprop(
                         engs[prev_slot], B_prev, h_game_ids[prev_slot].data_ptr(),
                         h_legal_probs[prev_slot].data_ptr(), h_wdl[prev_slot].data_ptr(),
                     )
+                    t_bp_acc += time.perf_counter() - tb0
                 prev_slot = cur_slot
                 B_prev = B_cur
 
             # Drain final in-flight bank
             if B_prev > 0:
+                tw0 = time.perf_counter()
                 sp_events[prev_slot].synchronize()
+                t_gpuw_acc += time.perf_counter() - tw0
+                tb0 = time.perf_counter()
                 lib.sp_step_backprop(
                     engs[prev_slot], B_prev, h_game_ids[prev_slot].data_ptr(),
                     h_legal_probs[prev_slot].data_ptr(), h_wdl[prev_slot].data_ptr(),
                 )
+                t_bp_acc += time.perf_counter() - tb0
             t_sp_acc += time.perf_counter() - t0
 
             # Drain completed samples from BOTH banks into GPU VRAM replay buffer
+            tp0 = time.perf_counter()
             for e in engs:
                 while True:
                     n_pop = lib.sp_pop_samples(e, pop_buf.ctypes.data, len(pop_buf))
@@ -1040,6 +1111,7 @@ def main():
                         break
                     replay.add(pop_buf[:n_pop])
                     pending_new_samples += n_pop
+            t_pop_acc += time.perf_counter() - tp0
 
             # ---- B. Zero-Stall GPU Training Steps ----
             if replay.size >= 4096 and pending_new_samples * args.sample_reuse >= args.batch_size:
@@ -1061,6 +1133,7 @@ def main():
                         g_warm = 0.15 + 0.85 * ((grad_steps - grow_step_start + 1) / 250.0)
                         lr_s *= g_warm
                     set_lr(lr_s)
+                    cur_lr_s = lr_s
 
                     (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                      mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t) = replay.sample_tensors(args.batch_size)
@@ -1082,7 +1155,9 @@ def main():
                         pol_weight=args.pol_weight,
                     )
                     loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    gn = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                    gn_acc_gpu[0] += gn.float()
+                    gn_acc_gpu[1] += (gn > args.grad_clip).float()
                     opt.step()
 
                     grad_steps += 1
@@ -1096,6 +1171,7 @@ def main():
 
                 sync_every = max(8, 16384 // args.batch_size)
                 if grad_steps - last_sync_step >= sync_every:
+                    tsy0 = time.perf_counter()
                     if args.fp8_infer:
                         sync_weights_fp8(infer_model, model)
                     elif infer_syncer is not None:
@@ -1105,6 +1181,7 @@ def main():
                     for e in engs:
                         lib.sp_clear_cache(e)
                     last_sync_step = grad_steps
+                    t_sync_acc += time.perf_counter() - tsy0
                 torch.cuda.synchronize()
                 t_tr_acc += time.perf_counter() - t1
 
@@ -1113,17 +1190,45 @@ def main():
             if now - last_log_t >= 30.0:
                 st = get_combined_stats()
                 el = now - t_start
+                dt = max(1e-3, now - last_log_t)
                 g_tot = max(1, st.total_games)
-                avg_ply = st.total_plies / g_tot
-                win_pct = 100.0 * st.games_win / g_tot
-                mate_pct = 100.0 * st.games_mate / g_tot
-                res_pct = 100.0 * st.games_resign / g_tot
-                evals_s = st.total_evals / max(1e-3, el)
-                games_s = st.total_games / max(1e-3, el)
-                sp_pct = 100.0 * t_sp_acc / max(1e-3, t_sp_acc + t_tr_acc)
+                dg = max(1, st.total_games - prev_st.total_games)
+                de = max(1, st.total_evals - prev_st.total_evals)
+                dkl = max(1, st.kl_count - prev_st.kl_count)
+                dcal = st.resign_cal_trig - prev_st.resign_cal_trig
+                dfalse = st.resign_cal_false - prev_st.resign_cal_false
+                dsteps = grad_steps - prev_steps
+                dsamp = max(1, replay.total_added - prev_samples)
+
+                avg_ply = (st.total_plies - prev_st.total_plies) / dg
+                win_pct = 100.0 * (st.games_win - prev_st.games_win) / dg
+                mate_pct = 100.0 * (st.games_mate - prev_st.games_mate) / dg
+                res_pct = 100.0 * (st.games_resign - prev_st.games_resign) / dg
+                fork_pct = 100.0 * (st.games_fork - prev_st.games_fork) / dg
+                alt_pct = 100.0 * (st.games_alt_fork - prev_st.games_alt_fork) / dg
+                false_res_pct = (100.0 * dfalse / dcal) if dcal > 0 else -1.0
+                cache_pct = 100.0 * (st.cache_hits - prev_st.cache_hits) / de
+                kl_pi_p = (st.kl_pi_p_sum - prev_st.kl_pi_p_sum) / dkl
+                q_shift = (st.q_shift_sum - prev_st.q_shift_sum) / dkl
+                pol_ent = (st.pol_ent_sum - prev_st.pol_ent_sum) / dkl
+                evals_s = de / dt
+                games_s = (st.total_games - prev_st.total_games) / dt
+                eff_reuse = (dsteps * args.batch_size) / dsamp
+
+                tot_t = max(1e-3, t_sp_acc + t_tr_acc + t_pop_acc)
+                sp_pct = 100.0 * t_sp_acc / tot_t
+                sel_pct = 100.0 * t_sel_acc / tot_t
+                gpuw_pct = 100.0 * t_gpuw_acc / tot_t
+                bp_pct = 100.0 * t_bp_acc / tot_t
+                tr_pct = 100.0 * max(0.0, t_tr_acc - t_sync_acc) / tot_t
+                sync_pct = 100.0 * t_sync_acc / tot_t
+                t_sp_acc = t_tr_acc = t_sel_acc = t_gpuw_acc = t_bp_acc = t_pop_acc = t_sync_acc = 0.0
+
                 lc = max(1, loss_cnt)
                 lv = (loss_acc_gpu / lc).cpu().tolist()
+                gv = (gn_acc_gpu / lc).cpu().tolist()
                 loss_acc_gpu.zero_()
+                gn_acc_gpu.zero_()
                 loss_cnt = 0
                 row = {
                     "t": round(el, 1),
@@ -1138,7 +1243,28 @@ def main():
                     "dec_pct": round(win_pct, 1),
                     "mate_pct": round(mate_pct, 1),
                     "res_pct": round(res_pct, 1),
+                    "false_res_pct": round(false_res_pct, 2),
+                    "draw_rep_pct": round(100.0 * (st.games_draw_rep - prev_st.games_draw_rep) / dg, 1),
+                    "draw_50_pct": round(100.0 * (st.games_draw_50 - prev_st.games_draw_50) / dg, 1),
+                    "draw_insuf_pct": round(100.0 * (st.games_draw_insuf - prev_st.games_draw_insuf) / dg, 1),
+                    "draw_stale_pct": round(100.0 * (st.games_draw_stale - prev_st.games_draw_stale) / dg, 1),
+                    "draw_maxply_pct": round(100.0 * (st.games_maxply - prev_st.games_maxply) / dg, 1),
+                    "fork_pct": round(fork_pct, 1),
+                    "alt_fork_pct": round(alt_pct, 1),
+                    "cache_pct": round(cache_pct, 1),
+                    "kl_pi_p": round(kl_pi_p, 4),
+                    "q_shift": round(q_shift, 4),
+                    "pol_ent": round(pol_ent, 4),
+                    "grad_norm": round(gv[0], 3),
+                    "clip_pct": round(100.0 * gv[1], 1),
+                    "lr_muon": round(args.lr_muon * grow_lr_mult * cur_lr_s, 5),
+                    "eff_reuse": round(eff_reuse, 2),
                     "sp_pct": round(sp_pct, 1),
+                    "sel_pct": round(sel_pct, 1),
+                    "gpuw_pct": round(gpuw_pct, 1),
+                    "bp_pct": round(bp_pct, 1),
+                    "tr_pct": round(tr_pct, 1),
+                    "sync_pct": round(sync_pct, 1),
                     "pol": round(lv[1], 4),
                     "wdl": round(lv[2], 4),
                     "mlh": round(lv[3], 4),
@@ -1147,13 +1273,18 @@ def main():
                     "tac": round(lv[7], 4),
                 }
                 metrics_log.append(row)
+                fr_str = f"{false_res_pct:.1f}%" if false_res_pct >= 0 else "n/a"
                 print(
                     f"[t={el:6.1f}s] steps={grad_steps:6d} | evals/s={evals_s:7,.0f} games={st.total_games:7,d} ({games_s:5.1f}/s) "
-                    f"| ply={avg_ply:4.1f} dec={win_pct:4.1f}% mate={mate_pct:4.1f}% "
+                    f"| ply={avg_ply:4.1f} dec={win_pct:4.1f}% mate={mate_pct:4.1f}% res={res_pct:4.1f}%(f={fr_str}) "
+                    f"| KL={kl_pi_p:.3f} dQ={q_shift:.3f} gn={gv[0]:.2f}({100*gv[1]:.0f}%) "
                     f"| L(pol={row['pol']:.3f} wdl={row['wdl']:.3f} fut={row['fut']:.3f} cq={row['cq']:.3f} tac={row['tac']:.3f}) "
-                    f"| win={replay.active_window()//1000}k sp={sp_pct:.0f}%",
+                    f"| T(sel={sel_pct:.0f} gw={gpuw_pct:.0f} bp={bp_pct:.0f} tr={tr_pct:.0f}%)",
                     flush=True,
                 )
+                prev_st = st
+                prev_steps = grad_steps
+                prev_samples = replay.total_added
                 last_log_t = now
 
             if args.save_every > 0 and (now - last_save_t >= args.save_every):

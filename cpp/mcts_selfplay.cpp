@@ -95,6 +95,19 @@ struct alignas(8) SelfPlayStats {
   uint64_t full_moves;
   uint64_t samples_pushed;
   uint64_t samples_dropped;
+  uint64_t games_draw_rep;
+  uint64_t games_draw_50;
+  uint64_t games_draw_insuf;
+  uint64_t games_draw_stale;
+  uint64_t games_fork;
+  uint64_t games_alt_fork;
+  uint64_t resign_cal_trig;
+  uint64_t resign_cal_false;
+  uint64_t cache_hits;
+  uint64_t kl_count;
+  double   kl_pi_p_sum;
+  double   q_shift_sum;
+  double   pol_ent_sum;
 };
 
 // Fast xoshiro256** RNG
@@ -224,7 +237,10 @@ struct GameSlot {
   bool root_noise_applied = false;
   int resign_streak = 0;
   int resign_side = 0; // +1 white winning, -1 black winning
+  int cal_resign_side = 0; // first side triggering resign threshold on disable_resign calibration games
   bool disable_resign = false;
+  bool is_forked = false;
+  bool is_alt_fork = false;
   uint8_t start_bucket = 2;
 
   // Gumbel root state
@@ -441,6 +457,9 @@ struct Engine {
 
   void reset_game(GameSlot& g) {
     g.in_reeval = false;
+    g.is_forked = false;
+    g.is_alt_fork = false;
+    g.cal_resign_side = 0;
     if (g.want_reeval && saved_size >= 2048) {
       const SavedPos& sp = saved_pool[g.rng.next() % saved_size];
       g.in_reeval = true;
@@ -462,11 +481,13 @@ struct Engine {
     }
 
     if (fork_p > 0.0f && saved_size >= 2048 && g.rng.uniform() < fork_p) {
+      g.is_forked = true;
       if (alt_fork_p > 0.0f && alt_size >= 1024 && g.rng.uniform() < alt_fork_p) {
         const AltForkPos& ap = alt_pool[g.rng.next() % alt_size];
         g.root_board = ap.board;
         g.prev_board = ap.prev_board;
         g.has_prev = true;
+        g.is_alt_fork = true;
       } else {
         const SavedPos& sp = saved_pool[g.rng.next() % saved_size];
         g.root_board = sp.board;
@@ -891,10 +912,7 @@ struct Engine {
   }
 
   // Finish move for game g: extract policy/soft/childQ targets, play move, maybe finish game
-  void finish_move(GameSlot& g, int tid, uint64_t& loc_moves, uint64_t& loc_full,
-                   uint64_t& loc_games, uint64_t& loc_win, uint64_t& loc_draw,
-                   uint64_t& loc_resign, uint64_t& loc_maxply, uint64_t& loc_mate,
-                   uint64_t& loc_plies) {
+  void finish_move(GameSlot& g, int tid, SelfPlayStats& loc) {
     MNode& root = g.pool[g.root_idx];
     if (!root.expanded || root.num_children == 0) {
       // Terminal at root (shouldn't happen unless startpos was terminal)
@@ -1136,10 +1154,28 @@ struct Engine {
       }
 
       thread_samples[tid].push_back(smp);
-      ++loc_moves;
-      ++loc_full;
+      ++loc.total_moves;
+      ++loc.full_moves;
       reset_game(g);
       return;
+    }
+
+    // Track zero-overhead search-vs-raw signal telemetry on full moves
+    if (g.is_full && nc > 0) {
+      double kl = 0.0, ent = 0.0;
+      for (int i = 0; i < nc; ++i) {
+        float p_t = pi[i];
+        if (p_t > 1e-6f) {
+          float p_raw = std::max(g.pool[fc + i].prior, 1e-6f);
+          double lpt = std::log((double)p_t);
+          ent -= (double)p_t * lpt;
+          kl  += (double)p_t * (lpt - std::log((double)p_raw));
+        }
+      }
+      loc.kl_pi_p_sum += std::max(0.0, kl);
+      loc.pol_ent_sum += std::max(0.0, ent);
+      loc.q_shift_sum += std::fabs((double)soft_wl - (double)root.q_leaf);
+      ++loc.kl_count;
     }
 
     // Optional counterfactual 2nd-best move capture for Buffer-Forked Self-Play
@@ -1226,8 +1262,8 @@ struct Engine {
 
     rec.played_move_data = g.pool[fc + chosen_ci].move_data;
     g.traj.push_back(rec);
-    ++loc_moves;
-    if (g.is_full) ++loc_full;
+    ++loc.total_moves;
+    if (g.is_full) ++loc.full_moves;
 
     // 6. Apply chosen move to game board
     Move chosen_mv(g.pool[fc + chosen_ci].move_data);
@@ -1241,6 +1277,7 @@ struct Engine {
     bool game_over = false;
     int result_white = 0; // +1 white win, -1 black win, 0 draw
     bool ended_mate = false, ended_resign = false, ended_maxply = false;
+    bool ended_stale = false, ended_50 = false, ended_insuf = false, ended_rep = false;
 
     Move next_legal[MAX_LEGAL];
     int n_next = g.root_board.gen_legal(next_legal);
@@ -1252,25 +1289,38 @@ struct Engine {
         ended_mate = true;
       } else {
         result_white = 0;
+        ended_stale = true;
       }
-    } else if (g.root_board.rule50 >= 100 || g.root_board.is_insufficient_material() ||
-               g.count_reps(g.root_board.hash, nullptr, 0) >= 3) {
+    } else if (g.root_board.rule50 >= 100) {
       game_over = true;
       result_white = 0;
+      ended_50 = true;
+    } else if (g.root_board.is_insufficient_material()) {
+      game_over = true;
+      result_white = 0;
+      ended_insuf = true;
+    } else if (g.count_reps(g.root_board.hash, nullptr, 0) >= 3) {
+      game_over = true;
+      result_white = 0;
+      ended_rep = true;
     } else if ((int)g.traj.size() >= cfg.max_plies) {
       game_over = true;
       result_white = 0;
       ended_maxply = true;
-    } else if (!g.disable_resign && cfg.resign_thresh > 0.0f && cfg.resign_thresh < 1.0f) {
-      // Track consistent White-POV advantage across consecutive plies (fixes STM sign-flip!)
+    } else if (cfg.resign_thresh > 0.0f && cfg.resign_thresh < 1.0f) {
+      // Track consistent White-POV advantage across consecutive plies (also on calibration games!)
       float wl_white = (rec.stm == WHITE) ? soft_wl : -soft_wl;
       int cur_side = (wl_white > cfg.resign_thresh) ? 1 : ((wl_white < -cfg.resign_thresh) ? -1 : 0);
       if (cur_side != 0 && cur_side == g.resign_side) {
         ++g.resign_streak;
         if (g.resign_streak >= cfg.resign_plies) {
-          game_over = true;
-          result_white = cur_side;
-          ended_resign = true;
+          if (!g.disable_resign) {
+            game_over = true;
+            result_white = cur_side;
+            ended_resign = true;
+          } else if (g.cal_resign_side == 0) {
+            g.cal_resign_side = cur_side;
+          }
         }
       } else if (cur_side != 0) {
         g.resign_side = cur_side;
@@ -1284,12 +1334,22 @@ struct Engine {
     if (game_over) {
       // Backwards pass: ApplyDeblunder + SoftTarget blend + future_board(+6) + emit samples!
       int T = (int)g.traj.size();
-      ++loc_games;
-      loc_plies += T;
-      if (result_white != 0) ++loc_win; else ++loc_draw;
-      if (ended_mate) ++loc_mate;
-      if (ended_resign) ++loc_resign;
-      if (ended_maxply) ++loc_maxply;
+      ++loc.total_games;
+      loc.total_plies += T;
+      if (result_white != 0) ++loc.games_win; else ++loc.games_draw;
+      if (ended_mate) ++loc.games_mate;
+      if (ended_resign) ++loc.games_resign;
+      if (ended_maxply) ++loc.games_maxply;
+      if (ended_stale) ++loc.games_draw_stale;
+      if (ended_50) ++loc.games_draw_50;
+      if (ended_insuf) ++loc.games_draw_insuf;
+      if (ended_rep) ++loc.games_draw_rep;
+      if (g.is_forked) ++loc.games_fork;
+      if (g.is_alt_fork) ++loc.games_alt_fork;
+      if (g.disable_resign && g.cal_resign_side != 0) {
+        ++loc.resign_cal_trig;
+        if (result_white != g.cal_resign_side) ++loc.resign_cal_false;
+      }
 
       // Running z_wdl from White's POV first, converted to ply t's STM POV
       // Better: maintain cur_wdl in ply t's STM POV directly!
@@ -1432,6 +1492,7 @@ struct Engine {
       }
     }
     stats.total_evals += sum_cache_hits;
+    stats.cache_hits += sum_cache_hits;
 
     // Compact batch indices
     int B = 0;
@@ -1469,8 +1530,8 @@ struct Engine {
       thread_alt[t].clear();
     }
 
-    uint64_t sum_moves = 0, sum_full = 0, sum_games = 0, sum_win = 0, sum_draw = 0;
-    uint64_t sum_resign = 0, sum_maxply = 0, sum_mate = 0, sum_plies = 0;
+    std::vector<SelfPlayStats> thread_stats(nt);
+    for (int t = 0; t < nt; ++t) std::memset(&thread_stats[t], 0, sizeof(SelfPlayStats));
 
     // First expand & backprop all B NN-evaluated leaves
     #pragma omp parallel for schedule(guided, 16)
@@ -1541,21 +1602,43 @@ struct Engine {
 
     // Second pass: finish any games that completed their move budget
     int G = (int)games.size();
-    #pragma omp parallel reduction(+:sum_moves,sum_full,sum_games,sum_win,sum_draw,sum_resign,sum_maxply,sum_mate,sum_plies)
+    #pragma omp parallel
     {
       int tid = omp_get_thread_num();
+      SelfPlayStats& loc = thread_stats[tid];
       #pragma omp for schedule(guided, 16)
       for (int i = 0; i < G; ++i) {
         GameSlot& g = games[i];
         if (g.move_active && g.sims_done >= g.move_budget) {
-          finish_move(g, tid, sum_moves, sum_full, sum_games, sum_win, sum_draw,
-                      sum_resign, sum_maxply, sum_mate, sum_plies);
+          finish_move(g, tid, loc);
         }
       }
     }
 
-    // Drain thread-local samples into ring buffer
+    // Drain thread-local samples and stats
     for (int t = 0; t < nt; ++t) {
+      const SelfPlayStats& ts = thread_stats[t];
+      stats.total_moves += ts.total_moves;
+      stats.full_moves  += ts.full_moves;
+      stats.total_games += ts.total_games;
+      stats.games_win   += ts.games_win;
+      stats.games_draw  += ts.games_draw;
+      stats.games_resign += ts.games_resign;
+      stats.games_maxply += ts.games_maxply;
+      stats.games_mate  += ts.games_mate;
+      stats.total_plies += ts.total_plies;
+      stats.games_draw_rep += ts.games_draw_rep;
+      stats.games_draw_50 += ts.games_draw_50;
+      stats.games_draw_insuf += ts.games_draw_insuf;
+      stats.games_draw_stale += ts.games_draw_stale;
+      stats.games_fork += ts.games_fork;
+      stats.games_alt_fork += ts.games_alt_fork;
+      stats.resign_cal_trig += ts.resign_cal_trig;
+      stats.resign_cal_false += ts.resign_cal_false;
+      stats.kl_count += ts.kl_count;
+      stats.kl_pi_p_sum += ts.kl_pi_p_sum;
+      stats.q_shift_sum += ts.q_shift_sum;
+      stats.pol_ent_sum += ts.pol_ent_sum;
       for (const auto& s : thread_samples[t]) {
         if (sq_count == sample_cap) {
           // Overwrite oldest
@@ -1581,15 +1664,6 @@ struct Engine {
     }
 
     stats.total_evals += (uint64_t)B;
-    stats.total_moves += sum_moves;
-    stats.full_moves  += sum_full;
-    stats.total_games += sum_games;
-    stats.games_win   += sum_win;
-    stats.games_draw  += sum_draw;
-    stats.games_resign += sum_resign;
-    stats.games_maxply += sum_maxply;
-    stats.games_mate  += sum_mate;
-    stats.total_plies += sum_plies;
   }
 
   int pop_samples(TrainSample* out_buf, int max_n) {
