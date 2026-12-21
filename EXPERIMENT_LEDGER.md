@@ -364,3 +364,15 @@
   - `2000n` (60g): `20W-18L-22D` (`51.67%`, `Ptnml [3,7,9,7,4]`)
   - `10,000n` (40g): **`6W-12L-22D` (`42.50%`, `-53 Elo`, LOS `93.2%` for A12, `Ptnml [1,9,5,5,0]`)**.
 - **Conclusive Root Cause:** Isolating away `160_bh`, `wdl_weight=2.5`, and high `sample_reuse` proved that **`--wd-muon 0.04` (`400×` stronger than `1e-4`) severely over-regularizes a 4M–5.5M trunk over 30k–50k steps** — winning `+191 Elo` in `200s` (`1.8k` steps) while starving value capacity at `1h` (`WDL_NLL 0.882 vs 0.821`, `-53 Elo` at `10k` nodes) and explaining why `run_2h_1` (`wd=1e-4`, `WDL_NLL=0.782`, `45%` vs SF12) beat `run_2h_2` (`wd=0.04`, `30%` vs SF12). Keep `se1/se2` in AdamW + `tac` smoothing, and dial `--wd-muon` down `10×` to `0.003–0.005`!
+
+### 7.3 Attempt 19 (`runs/attempt_19/final.pt`, 1 Hour — NEW 1-HOUR CHAMPION, `--wd-muon 0.004`)
+- **Recipe:** Exact Attempt 18 (`hybrid_6c2a_128 -> hybrid_6c2a_160`, `3.98M`, `v7`, `wdl_weight=2.0`, 100% pure full games, `se1/se2` in AdamW, `tac` smoothing `0.005`, `resign=0.90 (14%)`, `sample_reuse 1.25->1.50` after `0.45`) with **`--wd-muon 0.004`** and `--cd-start 0.72`.
+- **Totals:** `3,585.77s`, `356,612` games, `944.1M` evals (`263.3k/s`), `34,907` steps, **0 spikes**, bounded trunk weights (`w12 max=6.94`, `w3=4.44`, `c2=4.43`), `pol=1.144`, `gn=0.70 (0% clip)`.
+- **Offline Diagnostics (1,257 SF11/12 moves):** Beat Attempt 12 across EVERY metric: **`Top1=40.7%`, `Top3=72.6%`, `Top5=85.8%`, `Rank=3.08`, `NLL*=1.768`, `WDL_NLL=0.817`, `T_val*=1.00`, `Q_MSE=0.1755` (all-time 1h record!), `Jitter=0.1205`** (and `ckpt_45m` already beat A12's 60m `NLL*` & `Top3`!).
+- **Fixed-Node H2H vs Attempt 12 (`pst=1.45, vst=0.90`):**
+  - `2000n` (60g): **`23W-14L-23D` (`57.50%`, `+53 Elo`, LOS `95.47%`, `PairsRatio 2.20`, `Ptnml [1,4,14,7,4]`)**
+  - `10,000n` (40g): `9W-9L-22D` (`50.00%`, zero 0-2 sweeps). Pooled 100g: **`32W-23L-45D` (`54.50%`, `+31 Elo`)**.
+- **Uncontended `8+0.08` TC (`UCI v9` + `--tm-open-curve`, `pst=1.45, vst=0.90`, `0` forfeits):**
+  - vs full-strength 1-core **`Stockfish 11`** (40g): **`17W-12L-11D` (`56.25%`, `+44 Elo`, LOS `89.61%`, `PairsRatio 2.67`, `Ptnml [1,2,9,7,1]`)** -> **`~3544` CCRL 40/15 / `~3607` CCRL Blitz** (first 1-hour model to decisively beat 1-core Stockfish 11, `+50 Elo` over A12's `49.17%`!).
+  - vs full-strength 1-core **`Stockfish 12 NNUE`** (40g): `4W-23L-13D` (`26.25%`).
+- **Next High-EV Move:** Immediately apply this proven `--wd-muon 0.004` fix back to the **2-hour rung (`run_2h_4`)** — since `run_2h_2` and `run_2h_3` were BOTH hampered by `--wd-muon 0.04` over-regularization!
