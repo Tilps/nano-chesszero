@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Setup evaluation-only tools: Fastchess + official historic Stockfish 8..12 (1-core ladder).
+# Setup evaluation-only tools: Fastchess + official historic Stockfish 8..15 (1-core ladder).
 # NOTE: These binaries are STRICTLY for post-training evaluation — never used during training.
 set -euo pipefail
 
@@ -16,7 +16,7 @@ if [ ! -x "$ROOT/third_party/fastchess/fastchess" ]; then
   make -C "$ROOT/third_party/fastchess" -j"$JOBS" CXX="$CXX"
 fi
 
-# 2. Build Official Historic Stockfish 8, 9, 10, 11, 12 (GPL-3.0)
+# 2. Build Official Historic Stockfish 8, 9, 10, 11, 12, 13, 14, 15 (GPL-3.0)
 mkdir -p "$ROOT/third_party/historic_sf"
 if [ ! -d "$ROOT/third_party/historic_sf/repo" ]; then
   echo "=== Cloning Official Stockfish Repository ==="
@@ -35,19 +35,30 @@ for ver in sf_8 sf_9 sf_10 sf_11; do
   fi
 done
 
-if [ ! -x "$ROOT/third_party/historic_sf/stockfish_sf_12" ]; then
-  echo "=== Building Stockfish 12 (first NNUE release) ==="
-  NNUE_FILE="$ROOT/third_party/historic_sf/nn-82215d0fd0df.nnue"
-  if [ ! -f "$NNUE_FILE" ]; then
-    curl -fL "https://tests.stockfishchess.org/api/nn/nn-82215d0fd0df.nnue" -o "$NNUE_FILE"
+build_sf_nnue() {
+  local ver="$1"
+  local nnue="$2"
+  local arch="${3:-x86-64-avx2}"
+  if [ ! -x "$ROOT/third_party/historic_sf/stockfish_${ver}" ]; then
+    echo "=== Building Stockfish ${ver} (NNUE: ${nnue}) ==="
+    local nnue_file="$ROOT/third_party/historic_sf/${nnue}"
+    if [ ! -f "$nnue_file" ]; then
+      curl -fL "https://tests.stockfishchess.org/api/nn/${nnue}" -o "$nnue_file"
+    fi
+    git -C "$ROOT/third_party/historic_sf/repo" checkout -f "$ver" >/dev/null 2>&1
+    cp "$nnue_file" "$ROOT/third_party/historic_sf/repo/src/"
+    make -C "$ROOT/third_party/historic_sf/repo/src" clean >/dev/null 2>&1
+    make -C "$ROOT/third_party/historic_sf/repo/src" -j"$JOBS" build ARCH="$arch" COMP=gcc CXX="$CXX" >/dev/null 2>&1 || \
+    make -C "$ROOT/third_party/historic_sf/repo/src" -j"$JOBS" build ARCH=x86-64-avx2 COMP=gcc CXX="$CXX" >/dev/null 2>&1
+    cp "$ROOT/third_party/historic_sf/repo/src/stockfish" "$ROOT/third_party/historic_sf/stockfish_${ver}"
+    chmod +x "$ROOT/third_party/historic_sf/stockfish_${ver}"
   fi
-  git -C "$ROOT/third_party/historic_sf/repo" checkout -f sf_12 >/dev/null 2>&1
-  cp "$NNUE_FILE" "$ROOT/third_party/historic_sf/repo/src/"
-  make -C "$ROOT/third_party/historic_sf/repo/src" clean >/dev/null 2>&1
-  make -C "$ROOT/third_party/historic_sf/repo/src" -j"$JOBS" build ARCH=x86-64-avx2 COMP=gcc CXX="$CXX" >/dev/null 2>&1
-  cp "$ROOT/third_party/historic_sf/repo/src/stockfish" "$ROOT/third_party/historic_sf/stockfish_sf_12"
-  chmod +x "$ROOT/third_party/historic_sf/stockfish_sf_12"
-fi
+}
+
+build_sf_nnue sf_12 nn-82215d0fd0df.nnue x86-64-avx2
+build_sf_nnue sf_13 nn-62ef826d1a6d.nnue x86-64-avx512
+build_sf_nnue sf_14 nn-3475407dc199.nnue x86-64-avx512
+build_sf_nnue sf_15 nn-6877cd24400e.nnue x86-64-avx512
 
 echo "=== All evaluation tools ready in third_party/ ==="
 ls -lh "$ROOT/third_party/fastchess/fastchess" "$ROOT/third_party/historic_sf/stockfish_"*

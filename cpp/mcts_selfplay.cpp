@@ -95,6 +95,19 @@ struct alignas(8) SelfPlayStats {
   uint64_t full_moves;
   uint64_t samples_pushed;
   uint64_t samples_dropped;
+  uint64_t games_draw_rep;
+  uint64_t games_draw_50;
+  uint64_t games_draw_insuf;
+  uint64_t games_draw_stale;
+  uint64_t games_fork;
+  uint64_t games_alt_fork;
+  uint64_t resign_cal_trig;
+  uint64_t resign_cal_false;
+  uint64_t cache_hits;
+  uint64_t kl_count;
+  double   kl_pi_p_sum;
+  double   q_shift_sum;
+  double   pol_ent_sum;
 };
 
 // Fast xoshiro256** RNG
@@ -182,7 +195,30 @@ struct PlyRecord {
   uint16_t played_move_data;
 };
 
+struct SavedPos {
+  Board board;
+  Board prev_board;
+  bool has_prev = false;
+  float z_wdl[3]{};
+  float st_wdl[3]{};
+  float mlh = 0.5f;
+  uint8_t future_board[64]{};
+  uint16_t opp_move_flat = 0;
+  uint8_t has_opp_move = 0;
+  uint8_t piece_bucket = 1;
+};
+
+struct AltForkPos {
+  Board board;
+  Board prev_board;
+};
+
 struct GameSlot {
+  // Re-evaluation / buffer-fork state
+  bool want_reeval = false;
+  bool in_reeval = false;
+  SavedPos reeval_src{};
+
   Board root_board;
   Board prev_board;
   bool has_prev = false;
@@ -201,7 +237,10 @@ struct GameSlot {
   bool root_noise_applied = false;
   int resign_streak = 0;
   int resign_side = 0; // +1 white winning, -1 black winning
+  int cal_resign_side = 0; // first side triggering resign threshold on disable_resign calibration games
   bool disable_resign = false;
+  bool is_forked = false;
+  bool is_alt_fork = false;
   uint8_t start_bucket = 2;
 
   // Gumbel root state
@@ -323,6 +362,22 @@ struct Engine {
   size_t sq_head = 0, sq_tail = 0, sq_count = 0;
   std::vector<std::vector<TrainSample>> thread_samples;
 
+  // Sharp position ring pools for Buffer-Forked Self-Play & Selective Deep Root Re-Evaluation
+  static constexpr size_t SAVED_CAP = 65536;
+  static constexpr size_t ALT_CAP = 32768;
+  std::vector<SavedPos> saved_pool;
+  size_t saved_write = 0, saved_size = 0;
+  std::vector<AltForkPos> alt_pool;
+  size_t alt_write = 0, alt_size = 0;
+  std::vector<std::vector<SavedPos>> thread_saved;
+  std::vector<std::vector<AltForkPos>> thread_alt;
+
+  float fork_p = 0.0f;
+  float alt_fork_p = 0.0f;
+  float reeval_frac = 0.0f;
+  int   reeval_sims = 96;
+  float reeval_q_blend = 0.55f;
+
   // Per-bank lock-free Zobrist NNCache (read in step_select, written sequentially in step_backprop!)
   static constexpr size_t SP_CACHE_BITS = 18; // 262,144 entries (~70 MB)
   static constexpr size_t SP_CACHE_SIZE = 1ULL << SP_CACHE_BITS;
@@ -346,7 +401,11 @@ struct Engine {
     int nt = std::max(1, cfg.num_threads);
     omp_set_num_threads(nt);
     thread_samples.resize(nt);
+    thread_saved.resize(nt);
+    thread_alt.resize(nt);
     sample_queue.resize(sample_cap);
+    saved_pool.resize(SAVED_CAP);
+    alt_pool.resize(ALT_CAP);
     nn_cache.resize(SP_CACHE_SIZE);
     for (int i = 0; i < num_games; ++i) {
       games[i].rng.seed(cfg.seed ^ (uint64_t(i + 1) * 0x9E3779B97F4A7C15ULL));
@@ -383,7 +442,71 @@ struct Engine {
     }
   }
 
+  void set_reeval(float fp, float rf, int rsims, float rqb, float afp) {
+    fork_p = std::clamp(fp, 0.0f, 0.90f);
+    reeval_frac = std::clamp(rf, 0.0f, 1.0f);
+    reeval_sims = std::max(8, rsims);
+    reeval_q_blend = std::clamp(rqb, 0.0f, 1.0f);
+    alt_fork_p = std::clamp(afp, 0.0f, 1.0f);
+    int G = (int)games.size();
+    int n_re = std::clamp((int)(G * reeval_frac + 0.5f), 0, G);
+    for (int i = 0; i < G; ++i) {
+      games[i].want_reeval = (i >= G - n_re);
+    }
+  }
+
   void reset_game(GameSlot& g) {
+    g.in_reeval = false;
+    g.is_forked = false;
+    g.is_alt_fork = false;
+    g.cal_resign_side = 0;
+    if (g.want_reeval && saved_size >= 2048) {
+      const SavedPos& sp = saved_pool[g.rng.next() % saved_size];
+      g.in_reeval = true;
+      g.reeval_src = sp;
+      g.root_board = sp.board;
+      g.prev_board = sp.prev_board;
+      g.has_prev = sp.has_prev;
+      g.hist_len = 1;
+      g.hash_hist[0] = g.root_board.hash;
+      g.clear_tree();
+      g.move_active = false;
+      g.waiting_nn = false;
+      g.resign_streak = 0;
+      g.resign_side = 0;
+      g.disable_resign = true;
+      g.start_bucket = sp.piece_bucket;
+      g.traj.clear();
+      return;
+    }
+
+    if (fork_p > 0.0f && saved_size >= 2048 && g.rng.uniform() < fork_p) {
+      g.is_forked = true;
+      if (alt_fork_p > 0.0f && alt_size >= 1024 && g.rng.uniform() < alt_fork_p) {
+        const AltForkPos& ap = alt_pool[g.rng.next() % alt_size];
+        g.root_board = ap.board;
+        g.prev_board = ap.prev_board;
+        g.has_prev = true;
+        g.is_alt_fork = true;
+      } else {
+        const SavedPos& sp = saved_pool[g.rng.next() % saved_size];
+        g.root_board = sp.board;
+        g.prev_board = sp.prev_board;
+        g.has_prev = sp.has_prev;
+      }
+      g.hist_len = 1;
+      g.hash_hist[0] = g.root_board.hash;
+      g.clear_tree();
+      g.move_active = false;
+      g.waiting_nn = false;
+      g.resign_streak = 0;
+      g.resign_side = 0;
+      g.disable_resign = (g.rng.uniform() < cfg.resign_disable_p);
+      g.start_bucket = 1;
+      g.traj.clear();
+      return;
+    }
+
     float r = g.rng.uniform();
     const std::string* chosen = nullptr;
     uint8_t bkt = 2;
@@ -415,13 +538,16 @@ struct Engine {
 
   void start_move(GameSlot& g) {
     g.move_active = true;
-    g.is_full = (g.rng.uniform() < cfg.p_full);
-    g.move_budget = g.is_full ? cfg.n_full : cfg.n_fast;
+    if (g.in_reeval) {
+      g.is_full = true;
+      g.move_budget = reeval_sims;
+    } else {
+      g.is_full = (g.rng.uniform() < cfg.p_full);
+      g.move_budget = g.is_full ? cfg.n_full : cfg.n_fast;
+    }
     g.sims_done = 0;
     g.root_noise_applied = false;
     g.gumbel_init = false;
-    // Note: if reusing tree, count reused visits? No: run move_budget NEW playouts
-    // (or cap total visits at move_budget + existing/2) so search effort is crisp and predictable.
   }
 
   // Apply Dirichlet noise to root children (PUCT mode, full searches only)
@@ -786,10 +912,7 @@ struct Engine {
   }
 
   // Finish move for game g: extract policy/soft/childQ targets, play move, maybe finish game
-  void finish_move(GameSlot& g, int tid, uint64_t& loc_moves, uint64_t& loc_full,
-                   uint64_t& loc_games, uint64_t& loc_win, uint64_t& loc_draw,
-                   uint64_t& loc_resign, uint64_t& loc_maxply, uint64_t& loc_mate,
-                   uint64_t& loc_plies) {
+  void finish_move(GameSlot& g, int tid, SelfPlayStats& loc) {
     MNode& root = g.pool[g.root_idx];
     if (!root.expanded || root.num_children == 0) {
       // Terminal at root (shouldn't happen unless startpos was terminal)
@@ -973,6 +1096,110 @@ struct Engine {
       }
     }
 
+    // Fast path for Selective Deep Root Re-Evaluation (no full game rollout!)
+    if (g.in_reeval) {
+      TrainSample smp{};
+      g.root_board.pack_lc0(smp.board, g.has_prev ? &g.prev_board : nullptr, 0, 0);
+      smp.has_policy = 1;
+      smp.piece_bucket = g.reeval_src.piece_bucket;
+
+      struct PEnt { uint16_t idx; float p; };
+      PEnt pe[MAX_LEGAL];
+      int pn = 0;
+      for (int i = 0; i < nc; ++i) {
+        if (pi[i] > 1e-5f) pe[pn++] = {(uint16_t)g.pool[fc + i].lc0_idx, pi[i]};
+      }
+      if (pn > MAX_POLICY_SPARSE) {
+        std::partial_sort(pe, pe + MAX_POLICY_SPARSE, pe + pn,
+                          [](const PEnt& a, const PEnt& b) { return a.p > b.p; });
+        pn = MAX_POLICY_SPARSE;
+      }
+      float renorm = 0.0f;
+      for (int i = 0; i < pn; ++i) renorm += pe[i].p;
+      float inv = (renorm > 0.0f) ? (1.0f / renorm) : 1.0f;
+      smp.pol_count = (uint16_t)pn;
+      for (int i = 0; i < pn; ++i) {
+        smp.pol_idx[i] = pe[i].idx;
+        smp.pol_prob[i] = pe[i].p * inv;
+      }
+
+      float fresh_soft[3] = {soft_w, soft_d, soft_l};
+      float rqb = reeval_q_blend;
+      for (int k = 0; k < 3; ++k) {
+        smp.soft_wdl[k] = fresh_soft[k];
+        smp.z_wdl[k] = g.reeval_src.st_wdl[k];
+        smp.wdl_target[k] = (1.0f - rqb) * g.reeval_src.z_wdl[k] + rqb * fresh_soft[k];
+      }
+      smp.mlh = g.reeval_src.mlh;
+      std::memcpy(smp.future_board, g.reeval_src.future_board, 64);
+      smp.opp_move_flat = g.reeval_src.opp_move_flat;
+      smp.has_opp_move = g.reeval_src.has_opp_move;
+
+      struct QEnt { uint16_t idx; float q; uint32_t n; };
+      QEnt qe[MAX_LEGAL];
+      int qn = 0;
+      for (int i = 0; i < nc; ++i) {
+        if (n_arr[i] >= 2) qe[qn++] = {(uint16_t)g.pool[fc + i].lc0_idx, q_arr[i], n_arr[i]};
+      }
+      if (qn > MAX_CHILD_Q) {
+        std::partial_sort(qe, qe + MAX_CHILD_Q, qe + qn,
+                          [](const QEnt& a, const QEnt& b) { return a.n > b.n; });
+        qn = MAX_CHILD_Q;
+      }
+      smp.child_q_count = (uint8_t)qn;
+      for (int i = 0; i < qn; ++i) {
+        smp.child_q_idx[i] = qe[i].idx;
+        smp.child_q_val[i] = qe[i].q;
+        smp.child_q_wt[i]  = std::sqrt((float)qe[i].n);
+      }
+
+      thread_samples[tid].push_back(smp);
+      ++loc.total_moves;
+      ++loc.full_moves;
+      reset_game(g);
+      return;
+    }
+
+    // Track zero-overhead search-vs-raw signal telemetry on full moves
+    if (g.is_full && nc > 0) {
+      double kl = 0.0, ent = 0.0;
+      for (int i = 0; i < nc; ++i) {
+        float p_t = pi[i];
+        if (p_t > 1e-6f) {
+          float p_raw = std::max(g.pool[fc + i].prior, 1e-6f);
+          double lpt = std::log((double)p_t);
+          ent -= (double)p_t * lpt;
+          kl  += (double)p_t * (lpt - std::log((double)p_raw));
+        }
+      }
+      loc.kl_pi_p_sum += std::max(0.0, kl);
+      loc.pol_ent_sum += std::max(0.0, ent);
+      loc.q_shift_sum += std::fabs((double)soft_wl - (double)root.q_leaf);
+      ++loc.kl_count;
+    }
+
+    // Optional counterfactual 2nd-best move capture for Buffer-Forked Self-Play
+    if (alt_fork_p > 0.0f && (int)g.traj.size() >= 6 && g.root_board.piece_count() >= 6 &&
+        std::fabs(best_q) < 0.60f && nc >= 2) {
+      int alt_ci = -1;
+      float alt_q = -2.0f;
+      for (int i = 0; i < nc; ++i) {
+        if (i == chosen_ci || n_arr[i] < 2) continue;
+        if (q_arr[i] > alt_q && q_arr[i] >= best_q - 0.14f) {
+          alt_q = q_arr[i];
+          alt_ci = i;
+        }
+      }
+      if (alt_ci >= 0 && g.rng.uniform() < 0.15f) {
+        Board ab = g.root_board;
+        ab.make_move(Move(g.pool[fc + alt_ci].move_data));
+        Move tmp_leg[MAX_LEGAL];
+        if (!ab.is_insufficient_material() && ab.rule50 < 95 && ab.gen_legal(tmp_leg) > 0) {
+          thread_alt[tid].push_back({ab, g.root_board});
+        }
+      }
+    }
+
     // 5. Record ply into game trajectory
     PlyRecord rec{};
     uint8_t rep0 = (g.count_reps(g.root_board.hash, nullptr, 0) >= 2) ? 1 : 0;
@@ -1035,8 +1262,8 @@ struct Engine {
 
     rec.played_move_data = g.pool[fc + chosen_ci].move_data;
     g.traj.push_back(rec);
-    ++loc_moves;
-    if (g.is_full) ++loc_full;
+    ++loc.total_moves;
+    if (g.is_full) ++loc.full_moves;
 
     // 6. Apply chosen move to game board
     Move chosen_mv(g.pool[fc + chosen_ci].move_data);
@@ -1050,6 +1277,7 @@ struct Engine {
     bool game_over = false;
     int result_white = 0; // +1 white win, -1 black win, 0 draw
     bool ended_mate = false, ended_resign = false, ended_maxply = false;
+    bool ended_stale = false, ended_50 = false, ended_insuf = false, ended_rep = false;
 
     Move next_legal[MAX_LEGAL];
     int n_next = g.root_board.gen_legal(next_legal);
@@ -1061,25 +1289,38 @@ struct Engine {
         ended_mate = true;
       } else {
         result_white = 0;
+        ended_stale = true;
       }
-    } else if (g.root_board.rule50 >= 100 || g.root_board.is_insufficient_material() ||
-               g.count_reps(g.root_board.hash, nullptr, 0) >= 3) {
+    } else if (g.root_board.rule50 >= 100) {
       game_over = true;
       result_white = 0;
+      ended_50 = true;
+    } else if (g.root_board.is_insufficient_material()) {
+      game_over = true;
+      result_white = 0;
+      ended_insuf = true;
+    } else if (g.count_reps(g.root_board.hash, nullptr, 0) >= 3) {
+      game_over = true;
+      result_white = 0;
+      ended_rep = true;
     } else if ((int)g.traj.size() >= cfg.max_plies) {
       game_over = true;
       result_white = 0;
       ended_maxply = true;
-    } else if (!g.disable_resign && cfg.resign_thresh > 0.0f && cfg.resign_thresh < 1.0f) {
-      // Track consistent White-POV advantage across consecutive plies (fixes STM sign-flip!)
+    } else if (cfg.resign_thresh > 0.0f && cfg.resign_thresh < 1.0f) {
+      // Track consistent White-POV advantage across consecutive plies (also on calibration games!)
       float wl_white = (rec.stm == WHITE) ? soft_wl : -soft_wl;
       int cur_side = (wl_white > cfg.resign_thresh) ? 1 : ((wl_white < -cfg.resign_thresh) ? -1 : 0);
       if (cur_side != 0 && cur_side == g.resign_side) {
         ++g.resign_streak;
         if (g.resign_streak >= cfg.resign_plies) {
-          game_over = true;
-          result_white = cur_side;
-          ended_resign = true;
+          if (!g.disable_resign) {
+            game_over = true;
+            result_white = cur_side;
+            ended_resign = true;
+          } else if (g.cal_resign_side == 0) {
+            g.cal_resign_side = cur_side;
+          }
         }
       } else if (cur_side != 0) {
         g.resign_side = cur_side;
@@ -1093,12 +1334,22 @@ struct Engine {
     if (game_over) {
       // Backwards pass: ApplyDeblunder + SoftTarget blend + future_board(+6) + emit samples!
       int T = (int)g.traj.size();
-      ++loc_games;
-      loc_plies += T;
-      if (result_white != 0) ++loc_win; else ++loc_draw;
-      if (ended_mate) ++loc_mate;
-      if (ended_resign) ++loc_resign;
-      if (ended_maxply) ++loc_maxply;
+      ++loc.total_games;
+      loc.total_plies += T;
+      if (result_white != 0) ++loc.games_win; else ++loc.games_draw;
+      if (ended_mate) ++loc.games_mate;
+      if (ended_resign) ++loc.games_resign;
+      if (ended_maxply) ++loc.games_maxply;
+      if (ended_stale) ++loc.games_draw_stale;
+      if (ended_50) ++loc.games_draw_50;
+      if (ended_insuf) ++loc.games_draw_insuf;
+      if (ended_rep) ++loc.games_draw_rep;
+      if (g.is_forked) ++loc.games_fork;
+      if (g.is_alt_fork) ++loc.games_alt_fork;
+      if (g.disable_resign && g.cal_resign_side != 0) {
+        ++loc.resign_cal_trig;
+        if (result_white != g.cal_resign_side) ++loc.resign_cal_false;
+      }
 
       // Running z_wdl from White's POV first, converted to ply t's STM POV
       // Better: maintain cur_wdl in ply t's STM POV directly!
@@ -1110,6 +1361,8 @@ struct Engine {
       cur_wdl[2] = (res_after < 0) ? 1.0f : 0.0f;
 
       auto& out_vec = thread_samples[tid];
+      auto& sav_vec = thread_saved[tid];
+      int saved_from_game = 0;
       for (int t = T - 1; t >= 0; --t) {
         // Flip cur_wdl from ply t+1 POV to ply t POV
         std::swap(cur_wdl[0], cur_wdl[2]);
@@ -1185,6 +1438,34 @@ struct Engine {
           smp.has_opp_move = 0;
         }
         out_vec.push_back(smp);
+
+        // Capture up to 4 sharp / high-surprise real middlegame-endgame positions per game into saved_pool
+        if (saved_from_game < 4 && t >= 6 && t + 4 < T && pr.raw_board.piece_count() >= 6) {
+          float q_soft_t = pr.soft_wdl[0] - pr.soft_wdl[2];
+          float q_z_t = z_for_t[0] - z_for_t[2];
+          bool sharp = (std::fabs(pr.best_q) < 0.65f) || (std::fabs(q_soft_t - q_z_t) > 0.35f);
+          if (sharp && g.rng.uniform() < 0.25f) {
+            SavedPos sp{};
+            sp.board = pr.raw_board;
+            if (t > 0) {
+              sp.prev_board = g.traj[t - 1].raw_board;
+              sp.has_prev = true;
+            } else {
+              sp.has_prev = false;
+            }
+            for (int k = 0; k < 3; ++k) {
+              sp.z_wdl[k] = z_for_t[k];
+              sp.st_wdl[k] = st_w[k];
+            }
+            sp.mlh = smp.mlh;
+            std::memcpy(sp.future_board, smp.future_board, 64);
+            sp.opp_move_flat = smp.opp_move_flat;
+            sp.has_opp_move = smp.has_opp_move;
+            sp.piece_bucket = smp.piece_bucket;
+            sav_vec.push_back(sp);
+            ++saved_from_game;
+          }
+        }
       }
       reset_game(g);
     } else {
@@ -1211,6 +1492,7 @@ struct Engine {
       }
     }
     stats.total_evals += sum_cache_hits;
+    stats.cache_hits += sum_cache_hits;
 
     // Compact batch indices
     int B = 0;
@@ -1242,10 +1524,14 @@ struct Engine {
   // Wave Step 2: Scatter NN legal probabilities & WDL back to leaves, backprop, finish moves/games
   void step_backprop(int B, const int32_t* game_ids, const float* legal_probs, const float* wdl_3) {
     int nt = (int)thread_samples.size();
-    for (int t = 0; t < nt; ++t) thread_samples[t].clear();
+    for (int t = 0; t < nt; ++t) {
+      thread_samples[t].clear();
+      thread_saved[t].clear();
+      thread_alt[t].clear();
+    }
 
-    uint64_t sum_moves = 0, sum_full = 0, sum_games = 0, sum_win = 0, sum_draw = 0;
-    uint64_t sum_resign = 0, sum_maxply = 0, sum_mate = 0, sum_plies = 0;
+    std::vector<SelfPlayStats> thread_stats(nt);
+    for (int t = 0; t < nt; ++t) std::memset(&thread_stats[t], 0, sizeof(SelfPlayStats));
 
     // First expand & backprop all B NN-evaluated leaves
     #pragma omp parallel for schedule(guided, 16)
@@ -1316,21 +1602,43 @@ struct Engine {
 
     // Second pass: finish any games that completed their move budget
     int G = (int)games.size();
-    #pragma omp parallel reduction(+:sum_moves,sum_full,sum_games,sum_win,sum_draw,sum_resign,sum_maxply,sum_mate,sum_plies)
+    #pragma omp parallel
     {
       int tid = omp_get_thread_num();
+      SelfPlayStats& loc = thread_stats[tid];
       #pragma omp for schedule(guided, 16)
       for (int i = 0; i < G; ++i) {
         GameSlot& g = games[i];
         if (g.move_active && g.sims_done >= g.move_budget) {
-          finish_move(g, tid, sum_moves, sum_full, sum_games, sum_win, sum_draw,
-                      sum_resign, sum_maxply, sum_mate, sum_plies);
+          finish_move(g, tid, loc);
         }
       }
     }
 
-    // Drain thread-local samples into ring buffer
+    // Drain thread-local samples and stats
     for (int t = 0; t < nt; ++t) {
+      const SelfPlayStats& ts = thread_stats[t];
+      stats.total_moves += ts.total_moves;
+      stats.full_moves  += ts.full_moves;
+      stats.total_games += ts.total_games;
+      stats.games_win   += ts.games_win;
+      stats.games_draw  += ts.games_draw;
+      stats.games_resign += ts.games_resign;
+      stats.games_maxply += ts.games_maxply;
+      stats.games_mate  += ts.games_mate;
+      stats.total_plies += ts.total_plies;
+      stats.games_draw_rep += ts.games_draw_rep;
+      stats.games_draw_50 += ts.games_draw_50;
+      stats.games_draw_insuf += ts.games_draw_insuf;
+      stats.games_draw_stale += ts.games_draw_stale;
+      stats.games_fork += ts.games_fork;
+      stats.games_alt_fork += ts.games_alt_fork;
+      stats.resign_cal_trig += ts.resign_cal_trig;
+      stats.resign_cal_false += ts.resign_cal_false;
+      stats.kl_count += ts.kl_count;
+      stats.kl_pi_p_sum += ts.kl_pi_p_sum;
+      stats.q_shift_sum += ts.q_shift_sum;
+      stats.pol_ent_sum += ts.pol_ent_sum;
       for (const auto& s : thread_samples[t]) {
         if (sq_count == sample_cap) {
           // Overwrite oldest
@@ -1343,18 +1651,19 @@ struct Engine {
         ++sq_count;
         ++stats.samples_pushed;
       }
+      for (const auto& sp : thread_saved[t]) {
+        saved_pool[saved_write] = sp;
+        saved_write = (saved_write + 1) % SAVED_CAP;
+        if (saved_size < SAVED_CAP) ++saved_size;
+      }
+      for (const auto& ap : thread_alt[t]) {
+        alt_pool[alt_write] = ap;
+        alt_write = (alt_write + 1) % ALT_CAP;
+        if (alt_size < ALT_CAP) ++alt_size;
+      }
     }
 
     stats.total_evals += (uint64_t)B;
-    stats.total_moves += sum_moves;
-    stats.full_moves  += sum_full;
-    stats.total_games += sum_games;
-    stats.games_win   += sum_win;
-    stats.games_draw  += sum_draw;
-    stats.games_resign += sum_resign;
-    stats.games_maxply += sum_maxply;
-    stats.games_mate  += sum_mate;
-    stats.total_plies += sum_plies;
   }
 
   int pop_samples(TrainSample* out_buf, int max_n) {
@@ -1439,6 +1748,10 @@ void sp_get_stats(void* h, SelfPlayStats* out) {
 
 void sp_clear_cache(void* h) {
   static_cast<Engine*>(h)->clear_cache();
+}
+
+void sp_set_reeval(void* h, float fork_p, float reeval_frac, int reeval_sims, float reeval_q_blend, float alt_fork_p) {
+  static_cast<Engine*>(h)->set_reeval(fork_p, reeval_frac, reeval_sims, reeval_q_blend, alt_fork_p);
 }
 
 } // extern "C"

@@ -142,6 +142,12 @@ struct UciEngine {
   uint64_t cache_probes = 0;
   uint64_t dag_hits = 0;
   uint64_t forced_skips = 0;
+  uint64_t batches_total = 0;
+  uint64_t evals_total = 0;
+  uint64_t coll_total = 0;
+  uint64_t resolved_total = 0;
+  uint64_t path_len_sum = 0;
+  uint64_t path_cnt = 0;
 
   UciEngine(const UciConfig& c) : cfg(c) {
     T();
@@ -207,6 +213,12 @@ struct UciEngine {
     cache_probes = 0;
     dag_hits = 0;
     forced_skips = 0;
+    batches_total = 0;
+    evals_total = 0;
+    coll_total = 0;
+    resolved_total = 0;
+    path_len_sum = 0;
+    path_cnt = 0;
   }
 
   static Move parse_uci_move(const Board& b, const std::string& s) {
@@ -354,7 +366,9 @@ struct UciEngine {
 
   inline float get_cpuct(uint32_t parent_n, bool is_root) const {
     float base_c = is_root ? cfg.cpuct_root : cfg.cpuct;
-    return base_c + cfg.cpuct_factor * std::log(((float)parent_n + cfg.cpuct_base + 1.0f) / cfg.cpuct_base);
+    float x = ((float)parent_n + 1.0f) / cfg.cpuct_base;
+    float lg = (x < 0.04f) ? (x * (1.0f - 0.5f * x)) : std::log(1.0f + x);
+    return base_c + cfg.cpuct_factor * lg;
   }
 
   inline float node_q(const LowNode& nd) const {
@@ -385,7 +399,7 @@ struct UciEngine {
         if (en > 0) visited_p += e.prior;
       }
       float sqrt_n = std::sqrt((float)local_n);
-      float c = get_cpuct(local_n, is_root);
+      float c_sqrt = get_cpuct(local_n, is_root) * sqrt_n;
       float parent_q = node_q(u);
       float fpu = parent_q - (is_root ? cfg.fpu_red_root : cfg.fpu_red) * std::sqrt(visited_p);
       int best_i = 0;
@@ -400,7 +414,7 @@ struct UciEngine {
           else if (ch.visits > 0) q = -node_q(ch);
         }
         uint32_t ns = e.visits + e.in_flight;
-        float s = q + c * e.prior * sqrt_n / (1.0f + (float)ns);
+        float s = q + c_sqrt * e.prior / (1.0f + (float)ns);
         if (s > best_s) { best_s = s; best_i = i; }
       }
       return best_i;
@@ -707,6 +721,7 @@ struct UciEngine {
                    uint16_t* out_legal_cnt) {
     auto& pend = pending[slot & 1];
     pend.clear();
+    if (pend.capacity() < 512) pend.reserve(512);
     int target_b = std::min(cfg.minibatch, std::max(1, max_nodes_rem));
     int eval_cnt = 0;
     int coll_cnt = 0;
@@ -722,9 +737,11 @@ struct UciEngine {
       uint64_t tree_h[128];
       int tree_hlen = 0;
 
-      PendingLeaf pl{};
+      pend.emplace_back();
+      PendingLeaf& pl = pend.back();
       pl.path_len = 0;
       pl.node_path[pl.path_len++] = u;
+      bool keep_pl = false;
 
       float tw = cfg.use_unc_weight ? cfg.unc_cap : 1.0f;
       bool done_sim = false;
@@ -743,7 +760,7 @@ struct UciEngine {
             for (int k = 0; k < pl.path_len; ++k) nodes[pl.node_path[k]].in_flight += 1;
             for (int k = 0; k < pl.path_len - 1; ++k) edges[pl.edge_path[k]].in_flight += 1;
             pl.is_collision = true;
-            pend.push_back(pl);
+            keep_pl = true;
             ++coll_cnt;
             done_sim = true;
             break;
@@ -833,7 +850,9 @@ struct UciEngine {
             pl.r0 = (count_reps(b.hash, tree_h, tree_hlen) >= 2) ? 1 : 0;
             pl.is_collision = false;
 
-            pend.push_back(pl);
+            keep_pl = true;
+            path_len_sum += (uint64_t)pl.path_len;
+            ++path_cnt;
             ++eval_cnt;
             done_sim = true;
             break;
@@ -931,6 +950,7 @@ struct UciEngine {
           done_sim = true;
         }
       }
+      if (!keep_pl) pend.pop_back();
     }
     if (eval_cnt > 0) {
       const int n_pend = (int)pend.size();
@@ -948,7 +968,19 @@ struct UciEngine {
         uint16_t pv = (p.num_moves > 0) ? dst[0] : 0;
         for (int k = p.num_moves; k < UCI_MAX_LEGAL; ++k) dst[k] = pv;
       }
+      if (eval_cnt < cfg.minibatch) {
+        for (int ei = eval_cnt; ei < cfg.minibatch; ++ei) {
+          out_boards[ei] = out_boards[0];
+          out_legal_cnt[ei] = out_legal_cnt[0];
+          std::memcpy(out_legal_idx + (size_t)ei * UCI_MAX_LEGAL, out_legal_idx,
+                      UCI_MAX_LEGAL * sizeof(uint16_t));
+        }
+      }
     }
+    ++batches_total;
+    evals_total += (uint64_t)eval_cnt;
+    coll_total += (uint64_t)coll_cnt;
+    resolved_total += (uint64_t)resolved_cnt;
     return eval_cnt;
   }
 
@@ -1177,6 +1209,20 @@ void uci_get_stats(void* h, uint64_t* out_u64) {
   out_u64[1] = e->cache_probes;
   out_u64[2] = e->dag_hits;
   out_u64[3] = e->forced_skips;
+}
+
+void uci_get_stats_ex(void* h, uint64_t* out_u64) {
+  auto* e = static_cast<UciEngine*>(h);
+  out_u64[0] = e->cache_hits;
+  out_u64[1] = e->cache_probes;
+  out_u64[2] = e->dag_hits;
+  out_u64[3] = e->forced_skips;
+  out_u64[4] = e->batches_total;
+  out_u64[5] = e->evals_total;
+  out_u64[6] = e->coll_total;
+  out_u64[7] = e->resolved_total;
+  out_u64[8] = e->path_len_sum;
+  out_u64[9] = e->path_cnt;
 }
 
 } // extern "C"

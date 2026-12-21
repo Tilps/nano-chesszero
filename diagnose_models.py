@@ -142,7 +142,7 @@ def extract_dataset(pgn_paths: list[str], min_ply: int = 8, max_positions: int =
                                     stm_res = res_w if board.turn == chess.WHITE else -res_w
                                     out_cls = 0 if stm_res > 0 else (2 if stm_res < 0 else 1)
                                     mover = white_name if board.turn == chess.WHITE else black_name
-                                    is_sf = ("SF19" in mover) or ("Stockfish" in mover)
+                                    is_sf = ("SF" in mover) or ("Stockfish" in mover)
 
                                     cur_idx = len(boards_list)
                                     boards_list.append(h_b[0].numpy().copy())

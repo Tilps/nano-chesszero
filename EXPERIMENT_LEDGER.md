@@ -232,3 +232,167 @@
       - vs **Stockfish 12 NNUE (1t, ~3544 CCRL 40/15 / ~3656 Blitz):** **`5-7-8` (`45.00%`, `-35 Elo` -> `~3509` / `~3621` Blitz, `Ptnml [0,2,8,0,0]`)**
       - vs **Stockfish 19 `UCI_Elo=3190` (1t, calibrated `+70 Elo` above SF10):** **`7-2-11` (`62.50%`, `+89 Elo`, LOS `97.51%`, `PairsRatio 5.00`)**
       - vs **Stockfish 19 Full (1t, ~3750+ CCRL):** **`0-13-7` (`17.50%`, `-269 Elo` -> `~3480+` CCRL, `0` forfeits!)**
+
+## Phase 4: Position Re-Evaluation, Counterfactual Forking & 2-Stage Growing (`exp/pos-reeval`)
+
+1. **Controlled 200s Probe Campaign (`X0..X5`, `Y1..Y4`, `Z1..Z3` — 13 Probes, 500+ H2H Games):**
+   - Implemented lock-free `saved_pool` (`65k` recent sharp/high-surprise positions) + counterfactual 2nd-best-move `alt_pool` (`32k` positions after `Q_2nd >= best_q - 0.14`) and pure no-rollout deep root re-evaluation (`sp_set_reeval`) in [mcts_selfplay.cpp](cpp/mcts_selfplay.cpp).
+   - **`x2_altfork` (`--fork-p 0.35 --alt-fork-p 0.50 --fork-start 0.12`) vs Attempt 12 recipe (`x0_base`):**
+     - **`20-7-13` (`66.25%`, `+117 Elo`, LOS `99.87%`, `PairsRatio 11.00`) @ `400n`** and **`23-11-6` (`65.00%`, `+108 Elo`, LOS `98.47%`) @ `2000n`** — pooled **`43-18-19` (`65.62%`, `+112 Elo`, LOS `99.99%`)**!
+     - `x1_fork30` (direct forks, `alt=0.0`): `+44 Elo` (`19-14-7`), confirming `+73 Elo` came specifically from counterfactual 2nd-best moves!
+   - **`Z1..Z3` vs `x2_altfork` @ `2000n`:** `z1_alt85` (`alt=0.85`, `+44 Elo`, `T3=50.9%, T5=67.5%, NLL*=2.399`), `z3_early05` (`start=0.05`, `+53 Elo`, `18-12-10`, LOS `86.3%`), `z2_alt100` (`+17 Elo`, `Q_MSE=0.415`).
+   - **Zero-rollout re-evaluation verdict:** Early continuous re-eval (`x3_reeval25`) regressed `-285 Elo` (`4-31-5`); late-cooldown `N=128` re-eval (`x4_late_re`) beat `x0_base` alone (`+53 Elo`, `20-14-6`), but stacking it on `x2_altfork` (`y1_stack_alt_late`) lost `-98 Elo` (`10-21-9`, LOS `99.6%`) to pure `x2_altfork` at `2000n` — proving fresh terminal `z` on short counterfactual continuations outperforms stale-`z` zero-rollout re-eval at deep search.
+2. **Official 1-Hour Attempt 13 (`runs/attempt_13/final.pt`):** Clean A/B adding `--fork-p 0.35 --alt-fork-p 0.80 --fork-start 0.06` to Attempt 12 (`128 -> 160`, `3.98M`, `grow_lr_scale=0.90`).
+   - **`3,585.49s`**, **`380,895` games** (all-time record, `+31.8k` over A12!), **`963.6M` evals (`268.7k/s`)**, `33,708` steps.
+   - Reached **`Q_MSE=0.3916` / `Jitter=0.1174` already by minute 45** (`15m` faster than A12!) and set all-time **`SF_T1 = 34.0%`**, **but suffered 3 post-growth LR instability spikes (`t=1441s, 1952s, 2552s`, `pol 1.13->1.34`, `tac 0.004->0.026`)** and kept off-policy `alt-fork` active through final cooldown.
+   - Tied A12 at `2000n` (`19-20-21`, `49.2%`) and `10,000n` (`6-7-7`, `47.5%`); scored `5-7-8` (`45.0%`, `0` forfeits) vs full-strength `Stockfish 11` (1t).
+3. **Official 1-Hour Attempt 14 (`runs/attempt_14/final.pt`):** 2-Stage `Net2WiderNet` (`hybrid_6c2a_128 -> 160 -> 192`, `2.58M -> 3.98M -> 5.52M` at `t=16.2m, 37.8m`) + spike-free `--grow-lr-scale 0.74 --grad-clip 1.0` + `250`-step post-growth warmup + counterfactual forking.
+   - **`3,585.55s`**, **zero LR spikes**, **`361,449` games**, `884.4M` evals (`246.6k/s`), `31,468` steps; all-time best training losses (`pol=1.146, wdl=0.709, fut=0.309`) and all-time offline policy records (`SF_T3=64.7%`, `SF_T5=79.8%`, `NLL*=2.014`).
+   - Benchmarked `hybrid_6c2a_192` (`5.52M`) at `157.2k` real NPS in `UCI v7`. Lost `14-23-23 (42.5%, -53 Elo)` to A12 at `2000n` because `C=192` only had 22 minutes (`~8k` steps) to converge its value head (`Q_MSE 0.3992` vs `0.3934`) — proving **`hybrid_6c2a_160` (`3.98M`) is compute-optimal for 1 hour**, while **2-stage `128 -> 160 -> 192` (`5.52M`) is tailored for the 2-hour rung**.
+   - Added `--fork-end` to [train.py](train.py) so the next 1-hour run (Attempt 15) can combine spike-free `grow_lr_scale=0.74 / grad_clip=1.0`, optimal 1-hour `128 -> 160` width, and counterfactual forking annealed off (`--fork-end 0.72`) before cosine cooldown.
+4. **`UCI v8` Zero-Copy Optimization & Deep-Search `pst` Scaling Reversal:**
+   - Replaced `PendingLeaf` per-sim zero-init/copy with in-place `pend.emplace_back()`, pre-multiplied `c_sqrt`, and fast small-`N` log in [uci_mcts.cpp](cpp/uci_mcts.cpp).
+   - **Important calibration lesson:** On Attempt 12 (`T_pol*=2.51`), `pst=1.85–1.90` beat `1.45` by `+96 Elo` (`LOS 99.65%`) at `2000n`, **yet reversed to `-89 Elo` (`3-8-9`, LOS `97.5%`) at `10,000n`** and dropped `45.0% -> 35.0%` vs `Stockfish 12 NNUE` at `8+0.08` (pooled 40g vs SF12 NNUE: `8-16-16`, `40.0%`, zero 0-2 sweeps). Shallow `2000n` trees favor higher `pst` to compensate for limited exploration, whereas `10k–50k`-node searches peak at `pst=1.45–1.55, vst=0.90`.
+
+
+---
+
+## Phase 5 — Instrumentation, Blunder Autopsy, UCI v9 & Reuse/Fork Findings (Attempts 15–16)
+
+### 5.1 Zero-Overhead Telemetry & 100-Game Blunder Autopsy (`scripts/analyze_games.py`)
+- Added zero-overhead selfplay & training telemetry to `cpp/mcts_selfplay.cpp` & `train.py` (`false_res_pct` on calibration games, draw breakdown `rep/50/insuf/stale/maxply`, `KL(pi||p)`, `dQ=|soft_wl-q_leaf|`, `pol_ent`, `grad_norm`, `clip_pct`, `eff_reuse`, and wall-time split `sel/gw/bp/tr/sync`), plus `--telemetry` (`uci_get_stats_ex`) in `cpp/uci_mcts.cpp` & `uci_engine.py`.
+- Created `REVISITABLE_IDEAS.md` separating high-confidence rejections from low-sample/confounded ideas.
+- **100-game Attempt 12 PGN Autopsy (`a12_v7_vs_sf11_60g + 20g + a12_v7_vs_sf12_20g`, `25W-25L-50D`):**
+  - **Endgame is NOT the bottleneck:** `0/25` losses started in the endgame (`0.42%` blunder rate, `Q_MSE_sf=0.0509`, `SF_T1=43.2%, SF_T5=86.3%`).
+  - **Middlegame (`13–24pc`) is #1:** `3.4×` the blunder rate (`1.42%`), `2×` `Q_MSE_sf` (`0.1030`), optimistic bias `+0.118`, and `82%` (`33/40`) of worst blunders had raw NN value still near `0.00` right after blundering (`45%` missed SF best move in Top-3).
+  - **Opening time burn:** Moves 1–10 spent `487ms` avg (`322ms` p50) vs SF's `297ms` (`209ms` p50), leaving moves 21–35 at `100ms` p50 (`48%` of worst blunders happened under `<120ms`).
+
+### 5.2 UCI v9 Raw Dual-Slot CUDAGraph & GPU Roofline Telemetry
+- Replaced `torch.compile(..., mode="max-autotune")` per-batch Python trampoline with `max-autotune-no-cudagraphs` + explicit dual-slot `torch.cuda.CUDAGraph()` replay in `uci_engine.py` (with C++ batch padding in `cpp/uci_mcts.cpp`), cutting Python dispatch overhead from `114.5ms -> 42.1ms` per `310ms` move (`-63%`).
+- **Telemetry proved GPU (not CPU `gather_batch`) is the bottleneck** (`w` rose `29ms -> 103ms`, `g=131ms + s=34ms = 165ms < 270ms` GPU), saving us from unnecessary multi-threaded CPU gather complexity.
+- `fp16_mb192` reached `229k` NPS (`+11%`) and `fp16_mb256` `236k` NPS (`+15%`), **but a 60-game uncontended `4+0.04` TC match** (`--tm-div 24.0 --minibatch 192 --fp16` vs `--tm-div 15.5 --minibatch 128`, BF16) finished **`13W-15L-32D` (`48.33%`, `Ptnml [0,7,18,5,0]`)**: `mb=192`'s `2.3×` higher collision rate (`30.8` vs `13.6`) offset its `+11%` NPS gain, and adaptive `log_pace` damped `tm_div`. Kept `mb=128` + Raw Dual-Slot CUDAGraph as default.
+- Selfplay GPU roofline benchmark on `hybrid_6c2a_160`: `BF16` and `FP16` at `B=1024 (G=2048)` both hit **`~323k evals/s`** (`B=1536` `327k`, `B=2048` `306k`), proving `train.py` (`259k` end-to-end) already runs at **80% of bare-metal GPU roofline**.
+
+### 5.3 Attempt 15 (`runs/attempt_15/final.pt`, 1 Hour, Annealed Counterfactual Forking + Full Telemetry)
+- **Recipe:** Attempt 12 (`128 -> 160`, `3.98M`, `v7`, `sample_reuse=1.25`) + spike-free `--grow-lr-scale 0.74 --grad-clip 1.0` + annealed `--fork-p 0.35 --alt-fork-p 0.80 --fork-start 0.06 --fork-end 0.72`.
+- **Totals:** `3,585.55s`, `376,969` games, `965.4M` evals (`269.3k/s`, all-time record for `128->160`), `33,711` steps, **zero LR spikes** (`gn=1.08->0.94`, `clip=17%->9%`).
+- **Telemetry discoveries:**
+  - `false_res_pct = 0.56–0.67%` (super conservative resign calibration at `|Q|>=0.93`, 5 plies).
+  - Late `C=160` wall-time split: `gw=69%`, **`tr=12%`** (GPU training barely used!), `sel=3%`, `bp=4%`, while `KL(pi||p)=0.757` stayed high through minute 60.
+- **Offline Diagnostics (1,257 independent SF11/12 moves):** All-time policy & WDL records: **`Top1=41.2%`, `Top3=72.9%`, `Top5=86.2%`, `Rank=3.05`, `NLL*=1.767`, `WDL_NLL=0.810`, `ECE=0.022`** (vs A12: `40.5% / 71.5% / 85.1% / 3.17 / 1.806 / 0.821 / 0.026`).
+- **Evaluations:**
+  - H2H vs Attempt 12 (`2000n`, 60g): `16W-18L-26D` (`48.33%`, `Ptnml [3,9,6,11,1]`).
+  - H2H vs Attempt 12 (`10,000n`, 40g): **`9W-8L-23D` (`51.25%`, `Ptnml [0,3,13,4,0]`, zero 0-2 sweeps)**. Pooled 100g: `49.50%`.
+  - Uncontended `8+0.08` vs 1-core **Stockfish 11** (40g, `UCI v9`): **`14W-15L-11D` (`48.75%`, `-9 Elo`, `Ptnml [0,7,8,4,1]`, `0` forfeits)** — matches Attempt 12 (`49.17%`).
+  - Uncontended `8+0.08` vs 1-core **Stockfish 12 NNUE** (40g, `UCI v9`): **`1W-25L-14D` (`20.0%`, `Ptnml [5,14,1,0,0]`, `0` forfeits)** — whereas **Attempt 12 (`UCI v9`, 20g)** scored **`1W-7L-12D` (`35.0%`, `Ptnml [0,6,4,0,0]`, zero 0-2 sweeps; 60g pooled vs SF12 NNUE: `9W-23L-28D = 38.33%`, `-83 Elo`, ZERO 0-2 sweeps!)**.
+  - **Key Finding (Opening-Volume Dilution from Long `alt-fork`):** Autopsy proved `35%` midgame `alt-fork` through `frac=0.72` starved opening-game volume (`opening Mist >= 0.12` jumped `4.8% -> 7.4%` vs SF12, `Bias` shifted `-0.035 -> +0.032`, causing `19/25` gradual positional losses to NNUE) even while winning `+112 Elo` in `200s` probes and tying vs handcrafted SF11. Keep `alt-fork` strictly early-bootstrap (`0.06..0.25`) or off in 1h+ runs!
+
+### 5.4 `sample_reuse` & Joint Policy+Value KL Surprise Probes (`P0, P1, P1B, P2`) + Attempt 16
+- **`200s` Probes (`hybrid_6c2a_128`, 60g `2000n` H2H):**
+  - `p1_reuse22_sw35` (`sample_reuse=2.25`, joint Policy+Value KL `surprise_weight=0.35`) vs `p0_base` (`reuse=1.25, sw=0.0`): **`37W-12L-11D` (`70.83%`, `+154 Elo`, LOS `100.00%`, `Ptnml [1,1,11,6,11]`)**!
+  - `p1` (`sw=0.35`) vs `p1b` (`reuse=2.25, sw=0.0`): `27W-26L-7D` (`50.83%`, `+6 Elo`, `-14%` jitter, half bias) -> `sample_reuse=2.25` drove almost all of the `+154 Elo` early boost.
+  - `p2_v11deep` (`N: 16->24->40->64->96`, `resign=0.90/12%`) vs `p1`: `23W-25L-12D` (`48.33%`), verified `false_res = 0.0–1.1%` at `resign=0.90` and much lower `Q_MSE` (`0.2514` vs `0.2687`), though 17% fewer steps in `200s`.
+- **Attempt 16 (`runs/attempt_16/final.pt`, 1 Hour):**
+  - **Recipe:** `128 -> 160` (`grow_frac=0.30`), `v7`, `--sample-reuse 2.40 --surprise-weight 0.30 --sp-resign-thresh 0.90` + annealed `alt-fork`.
+  - **Totals:** `3,585.51s`, `52,765` steps (`+57%`), `313,347` games (`-17%`), `808.7M` evals (`225.6k/s`), `false_res ~0.6%`.
+  - **Result:** Lost **`14W-23L-23D` (`42.50%`, `-53 Elo`, `Ptnml [4,9,9,8,0]`)** to Attempt 12 at `2000n` (`60g`); offline `NLL*=1.826, WDL_NLL=0.845`.
+  - **Root Cause Caught Immediately by New Telemetry:** Joint `--surprise-weight 0.30` + flat `sample_reuse=2.40` (50% train time in early `N=16..24` phase!) at unchanged `lr_muon=0.025` caused **`clip_pct = 50–85%` and 4 massive gradient explosions (`gn = 3.62, 24.78, 7.17, 8.65`)**, damaging early calibration (`ckpt_15m Bias=-0.197`) and costing 63k games.
+  - **Actionable Lesson:** Use **`--surprise-weight 0.0`** and **late-only dynamic `sample_reuse`** (`1.25` early while `tr=38–42%`, ramping to `1.8–2.0` ONLY after growth when `tr` drops to `12%`!), plus `resign=0.90` (`0.6%` false-resign verified!).
+
+
+---
+
+## Phase 6 — Introducing the 2-Hour Ladder Rung (`run_2h_1`..`run_2h_3`, Moonlight Muon, `--tm-open-curve`, 1-Core SF12–SF15)
+
+### 6.1 Historic Stockfish 13–15 Builds & Architecture Pareto Sweep
+- Built `stockfish_sf_13` (`nn-62ef826d1a6d.nnue`), `stockfish_sf_14` (`nn-3475407dc199.nnue`), and `stockfish_sf_15` (`nn-6877cd24400e.nnue`) with AVX-512 + embedded official NNUE from `third_party/historic_sf/repo` (strictly external evaluation opponents).
+- **Architecture RTX 5090 Roofline (`BF16`, `reduce-overhead`):**
+  - `hybrid_6c2a_160` (`3.98M`): `SP(B=1024)=271.6k/s`, `UCI_GPU(B=128)=236.1k/s` (**`196.4k` real UCI NPS**)
+  - `hybrid_6c2a_160_bh` (`4.38M`, `+50%` wider value head `val_proj=48, val_fc=256`): **`194.8k` real UCI NPS** (`+30.5%` faster at TC than `C=192`!)
+  - `hybrid_6c2a_192` (`5.52M`): `SP=225.3k/s`, `UCI_GPU=170.0k/s` (`149.3k` real UCI NPS)
+  - `hybrid_8c2a_192` (`6.93M`): `SP=185.6k/s`, `UCI_GPU=133.5k/s`
+  - `hybrid_6c3a_192` (`5.92M`): `SP=160.7k/s`, `UCI_GPU=151.5k/s`
+  - `hybrid_1c6a_192` (`3.72M`): `SP=195.9k/s`, `UCI_GPU=175.4k/s`; `hybrid_6c4a_192` (`6.44M`): `SP=170.0k/s`, `UCI_GPU=135.7k/s`.
+
+### 6.2 `run_2h_1` (`runs/run_2h_1/final.pt`, 2 Hours, `128->160->192`) & Muon Weight-Explosion Discovery
+- **Recipe:** `hybrid_6c2a_128 -> 160 -> 192` (`grow_frac=0.16, 0.42`, `grow_lr_scale=0.78`, `grad_clip=1.0`), `v12_2h` (`N: 16->24->40->64->96->128`), `sample_reuse 1.25 -> 1.85` after `0.35`, `resign=0.90 (14%)`, early-only `alt-fork (0.04..0.16)`, `3M` VRAM replay.
+- **Totals:** `7,185.72s`, `448,633` games, `1.752B` evals (`243.9k/s`), `48,712` steps, `false_res ~0.5%`.
+- **Diagnostics:** Shattered all 1h records (`SF_T1=42.0%`, `T3=73.5%`, `T5=86.2%`, `NLL*=1.742`, `P<0.5%=3.7%`, `WDL_NLL=0.782`, `Bias=-0.006`, `AllT*=1.29`).
+- **Evaluations:** Beat 1h Attempt 12 at `10,000n` (`13-8-19`, `56.25%`, `+44 Elo`, LOS `88.23%`, `pst=1.25` vs `1.45`); vs 1-core `SF12 NNUE` (20g, `8+0.08`): **`6W-8L-6D` (`45.0%`)**; vs 1-core `SF15` (20g): `0W-12L-8D` (`20.0%`, `0` forfeits).
+- **Major Bug Found via Telemetry & Weight Audit:** `run_2h_1` suffered **15 Muon instability spikes (`gn=6.2..12.0`, `pol->1.49, tac->0.096`)**, and trunk weights exploded **20–50×** (`convs.5.se2 max=30.37`, `attns.0.w12 max=21.28, rms=1.27`, `tac_head max=26.03`) because `muon.py` had `weight_decay=1e-4` and included tiny `se1/se2` bottlenecks (`r/c=8`) in Muon!
+
+### 6.3 Moonlight Muon Fix (`+191 Elo` Probe) & `--tm-open-curve` (`+44 Elo` TC Fix)
+- **Moonlight Muon (`muon.py` + `train.py`):** Added `--wd-muon 0.04` decoupled weight decay on Muon trunk matrices, moved `se1/se2` into AdamW, and added `0.005` label smoothing on `tac_head`.
+  - **`200s` probe (`m1_wd04` vs `p0_base`, 60g @ `2000n`):** **`43W-13L-4D` (`75.00%`, `+191 Elo`, LOS `100.00%`, `Ptnml [2,0,9,4,15]`)**, cutting `max_w` (`4.07->2.52`), dropping `Q_MSE` (`0.2818->0.2572`), and raising `evals/s` (`308k->326k`).
+  - Parallel `200s` probe of pure-rules `in_c=53` (`m2_inc53` vs `m1_wd04`): lost `14-27-19` (`39.17%`, `-76 Elo`) due to compile/stem overhead.
+- **Opening Time Curve (`--tm-open-curve` in `uci_engine.py`):** Scales `base_ms` by `0.50 -> 1.00` over moves 1–10 with `log_pace` frozen during opening (shifting ~1.1–2.0s from moves 1–10 into middlegame moves 15–45 where 59% of worst blunders occurred at `<120ms`).
+  - **40g uncontended `4+0.04` TC match on `run_2h_2`:** **`12W-7L-21D` (`56.25%`, `+44 Elo`, LOS `96.38%`, `PairsRatio 3.50`, zero 0-2 sweeps!)**.
+
+### 6.4 `run_2h_2` (`C=192`, Moonlight Muon) & `run_2h_3` (`160_bh`, `195k` NPS + `--tm-open-curve`)
+- **`run_2h_2` (`runs/run_2h_2/final.pt`, 2 Hours):** `128->160->192` (`5.52M`), Moonlight Muon (`wd_muon=0.04`, `cd_start=0.55`), `wdl_weight=2.5`, `sample_reuse 1.25->2.35`, `v12_2h`.
+  - Totals: `7,185.61s`, `451,932` games, `1.733B` evals (`241.1k/s`), `54,238` steps, **0 spikes**, all conv/attn trunk weights `<4.5` (`se2` dropped `30.37->4.98`).
+  - **All-time offline value & NLL records:** `SF_T1=43.2%`, `T3=74.6%`, `T5=86.9%`, `Rank=2.98`, **`NLL*=1.709`**, **`Q_MSE=0.1738`**, `ECE=0.021`, `Jitter=0.1157`, `Bias=-0.003`.
+  - Beat `run_2h_1` at `2000n` (`17-16-27`, `50.83%`) and `10,000n` (`12-9-19`, `53.75%`, `+26 Elo`, ~`+70 Elo` over 1h A12 per node), **but at `8+0.08` TC (`149.3k` NPS, without `--tm-open-curve`)** scored `3-11-6` (`30.0%`) vs 1c SF12, `0-10-10` (`25.0%`) vs 1c SF13, `0-12-8` (`20.0%`) vs 1c SF15 (`0` forfeits).
+- **`run_2h_3` (`runs/run_2h_3/final.pt`, 2 Hours — Current 2h TC Champion):** `hybrid_6c2a_128 -> hybrid_6c2a_160_bh` (`4.38M`, `+50%` wider value head, **`194.8k` real UCI NPS** — `+30.5%` faster at TC than `C=192`!), Moonlight Muon (`wd_muon=0.04`, `grad_clip=1.6`, `5%` clip in cooldown), `wdl_weight=2.5`, `sample_reuse 1.25->2.35`, `v12_2h`.
+  - Totals: `7,186.38s`, `473,957` games, **`1.874B` evals (`260.8k/s`)**, `57,882` steps, **0 spikes**, `false_res ~0.4%`.
+  - **All-time policy tail records:** **`SF_T3=75.0%`**, `T5=86.9%`, `Rank=2.98`, **`P<1%=4.7%`**, **`P<0.5%=3.0%`** (42% fewer blind spots than 1h A12), `Q_MSE=0.1747`.
+  - **H2H vs `run_2h_2`:** `14-18-28` (`46.67%`) at `2000n`, **`13-12-15` (`51.25%`) at `10,000n`** (even before its `+30.5%` TC NPS advantage!).
+  - **Uncontended `8+0.08` (`--tm-open-curve`, `pst=1.30, vst=0.90`, `0` forfeits):**
+    - vs 1-core **`Stockfish 12 NNUE`** (20g): **`4W-8L-8D` (`40.0%`, zero 0-2 sweeps)**
+    - vs 1-core **`Stockfish 13`** (20g): **`3W-9L-8D` (`35.0%`, zero 0-2 sweeps, `+75 Elo` over `run_2h_2`!)**
+    - vs 1-core **`Stockfish 15`** (20g): `0W-12L-8D` (`20.0%`) — 60-game autopsy confirmed `--tm-open-curve` shifted `+1.1s` from moves 1–10 into moves 11–35 (`103->125ms` p50), leaving **gradual positional + tactical value depth (`17/29` gradual losses, `Q_MSE_sf=0.150`, `Bias=+0.16`)** as the remaining ~180–220 Elo gap to AVX-512 1-core SF15.
+
+
+---
+
+## Phase 7 — Backporting 2-Hour Discoveries to the 1-Hour Rung (Attempt 17)
+
+### 7.1 Attempt 17 (`runs/attempt_17/final.pt`, 1 Hour, Moonlight Muon + `160_bh` + `wdl_w=2.5` + Late `reuse=2.15`)
+- **Recipe:** `hybrid_6c2a_128 -> hybrid_6c2a_160_bh` (`4.38M`, `grow_frac=0.30`), Moonlight Muon (`wd_muon=0.04`, `grad_clip=1.6`, `grow_lr_scale=0.78`, `cd_start=0.62`), `v7`, `wdl_weight=2.5`, `sample_reuse 1.25->2.15` after `0.36`, `resign=0.90 (14%)`, early-only `alt-fork (0.05..0.22)`.
+- **Totals:** `3,585.81s`, `362,583` games, `892.1M` evals (`248.8k/s`), `40,446` steps, **0 spikes**, all conv/attn trunk weights `<4.2`, `pol=1.142` (all-time lowest 1h training policy loss).
+- **Offline Diagnostics (1,257 SF11/12 moves):** Policy beat A12 (`Top1=40.9% vs 40.5%`, `Top5=85.8% vs 85.1%`, `Rank=3.11 vs 3.17`, `NLL*=1.773 vs 1.806`, `Jitter=0.1195 vs 0.1245`, `Bias=-0.024 vs -0.035`), **but value overfit (`WDL_NLL=0.867` vs A12 `0.821`, `T_val*=1.10`, `Q_MSE=0.1823` vs `0.1797`)**.
+- **H2H vs Attempt 12 (`pst=1.45, vst=0.90`):**
+  - `2000n` (60g): `11W-19L-30D` (`43.33%`, `-47 Elo`, `Ptnml [3,9,11,7,0]`)
+  - `10,000n` (40g): **`8W-8L-24D` (`50.00%`, `±0 Elo`, `Ptnml [0,5,10,5,0]`, zero 0-2 sweeps)**.
+- **Root Cause (Clear Cross-Run Pattern):** Combining the larger value head (`160_bh`, `2×` wider `val_fc` = `786k` params under AdamW `wd=1e-4`) + `wdl_weight=2.5` + high late `sample_reuse=2.15` systematically degraded `WDL_NLL` across runs (`run_2h_1`: `0.782` -> `run_2h_2`: `0.792` -> `run_2h_3`: `0.821` -> `Attempt 17`: `0.867`), hurting shallow `2000n` play while Moonlight Muon's policy kept `10,000n` even. Next 1-hour backport (**Attempt 18**) should isolate **Moonlight Muon + `resign=0.90` + lean `6c2a_160` (`wdl_weight=2.0`, `reuse=1.25->1.50`)** cleanly!
+
+### 7.2 Attempt 18 (`runs/attempt_18/final.pt`, 1 Hour, Clean `wd_muon=0.04` Isolation)
+- **Recipe:** Exact Attempt 12 lean `hybrid_6c2a_128 -> hybrid_6c2a_160` (`3.98M`, `wdl_weight=2.0`, `v7`, 100% pure full games, no `alt-fork`) + Moonlight Muon (`--wd-muon 0.04`, `se1/se2` in AdamW, `grad_clip=1.5`, `cd_start=0.65`) + `sample_reuse 1.25->1.50` after `0.45` + `resign=0.90 (14%)`.
+- **Totals:** `3,585.70s`, `347,928` games, `872.8M` evals (`243.4k/s`), `32,568` steps, **0 spikes**, `0–1%` clip.
+- **Offline Diagnostics:** `Top1=40.0%`, `Top3=70.7%`, `NLL*=1.819`, **`WDL_NLL=0.882`**, **`Q_MSE=0.1915`** (vs A12: `40.5% / 71.5% / 1.806 / 0.821 / 0.1797`; at 30m/45m `WDL_NLL` stalled at `0.978 / 0.936`).
+- **H2H vs Attempt 12 (`pst=1.45, vst=0.90`):**
+  - `2000n` (60g): `20W-18L-22D` (`51.67%`, `Ptnml [3,7,9,7,4]`)
+  - `10,000n` (40g): **`6W-12L-22D` (`42.50%`, `-53 Elo`, LOS `93.2%` for A12, `Ptnml [1,9,5,5,0]`)**.
+- **Conclusive Root Cause:** Isolating away `160_bh`, `wdl_weight=2.5`, and high `sample_reuse` proved that **`--wd-muon 0.04` (`400×` stronger than `1e-4`) severely over-regularizes a 4M–5.5M trunk over 30k–50k steps** — winning `+191 Elo` in `200s` (`1.8k` steps) while starving value capacity at `1h` (`WDL_NLL 0.882 vs 0.821`, `-53 Elo` at `10k` nodes) and explaining why `run_2h_1` (`wd=1e-4`, `WDL_NLL=0.782`, `45%` vs SF12) beat `run_2h_2` (`wd=0.04`, `30%` vs SF12). Keep `se1/se2` in AdamW + `tac` smoothing, and dial `--wd-muon` down `10×` to `0.003–0.005`!
+
+### 7.3 Attempt 19 (`runs/attempt_19/final.pt`, 1 Hour — NEW 1-HOUR CHAMPION, `--wd-muon 0.004`)
+- **Recipe:** Exact Attempt 18 (`hybrid_6c2a_128 -> hybrid_6c2a_160`, `3.98M`, `v7`, `wdl_weight=2.0`, 100% pure full games, `se1/se2` in AdamW, `tac` smoothing `0.005`, `resign=0.90 (14%)`, `sample_reuse 1.25->1.50` after `0.45`) with **`--wd-muon 0.004`** and `--cd-start 0.72`.
+- **Totals:** `3,585.77s`, `356,612` games, `944.1M` evals (`263.3k/s`), `34,907` steps, **0 spikes**, bounded trunk weights (`w12 max=6.94`, `w3=4.44`, `c2=4.43`), `pol=1.144`, `gn=0.70 (0% clip)`.
+- **Offline Diagnostics (1,257 SF11/12 moves):** Beat Attempt 12 across EVERY metric: **`Top1=40.7%`, `Top3=72.6%`, `Top5=85.8%`, `Rank=3.08`, `NLL*=1.768`, `WDL_NLL=0.817`, `T_val*=1.00`, `Q_MSE=0.1755` (all-time 1h record!), `Jitter=0.1205`** (and `ckpt_45m` already beat A12's 60m `NLL*` & `Top3`!).
+- **Fixed-Node H2H vs Attempt 12 (`pst=1.45, vst=0.90`):**
+  - `2000n` (60g): **`23W-14L-23D` (`57.50%`, `+53 Elo`, LOS `95.47%`, `PairsRatio 2.20`, `Ptnml [1,4,14,7,4]`)**
+  - `10,000n` (40g): `9W-9L-22D` (`50.00%`, zero 0-2 sweeps). Pooled 100g: **`32W-23L-45D` (`54.50%`, `+31 Elo`)**.
+- **Uncontended `8+0.08` TC (`UCI v9` + `--tm-open-curve`, `pst=1.45, vst=0.90`, `0` forfeits):**
+  - vs full-strength 1-core **`Stockfish 11`** (40g): **`17W-12L-11D` (`56.25%`, `+44 Elo`, LOS `89.61%`, `PairsRatio 2.67`, `Ptnml [1,2,9,7,1]`)** -> **`~3544` CCRL 40/15 / `~3607` CCRL Blitz** (first 1-hour model to decisively beat 1-core Stockfish 11, `+50 Elo` over A12's `49.17%`!).
+  - vs full-strength 1-core **`Stockfish 12 NNUE`** (40g): `4W-23L-13D` (`26.25%`, `-179 Elo`).
+
+### 7.4 Ground-Truth Anchor Calibration (`SF12_NNUE_1t` vs `SF11_1t`, `8+0.08`, 60g)
+- Direct head-to-head on our exact Ryzen 9 9950X3D hardware (`Threads=1, Hash=64`, same `uho_eval_2k.pgn` book, `8+0.08`):
+  - **`SF12_NNUE_1t` vs `SF11_1t` (60g):** **`34W-2L-24D` (`76.67%`, `+207 Elo`, LOS `100.00%`, `Ptnml [0,0,4,20,6]`, zero losing pairs)**.
+- Confirms that on this UHO book + `8+0.08` blitz TC, 1-core `SF12 NNUE` is ~**`+207 Elo`** stronger than 1-core `SF11` (explaining why Attempt 19's `+44` vs SF11 / `-179` vs SF12 = `223 Elo` gap and Attempt 15's `-9` / `-241` = `232 Elo` gap are completely consistent, while Attempt 12's early 20g `45%` vs SF12 had run ~1.6σ hot).
+
+### 7.5 `run_2h_4` (`runs/run_2h_4/final.pt`, 2 Hours — NEW 2-HOUR CHAMPION, `--wd-muon 0.004`)
+- **Recipe:** Forward-port of Attempt 19's winning configuration to the 2-hour rung: lean `hybrid_6c2a_128 -> hybrid_6c2a_160` (`3.98M`, `196.4k` real UCI NPS, `grow_frac=0.16`, `grow_lr_scale=0.78`, `grad_clip=1.5`), Goldilocks Moonlight Muon (`--wd-muon 0.004`, `se1/se2` in AdamW, `tac` label smoothing `0.005`), `v12_2h` (`N: 16->24->40->64->96->128`), `wdl_weight=2.0`, 100% pure full games (no `alt-fork`), `resign=0.90 (14%)`, late `sample_reuse 1.25->1.75` after `0.40`, `3M` VRAM replay, `cd_start=0.65`.
+- **Totals:** `7,185.86s`, `454,054` games, `34.96M` moves, **`1,826,133,384` evals (`254,129/s`)**, `48,333` steps, **0 spikes** across all 2 hours, bounded weights (`tac_head max=14.90`, `attns.0.w12 max=7.67`, zero `se2` explosion), late `L(pol=1.253, wdl=0.764, cq=0.072, tac=0.037)`, `gn=0.72–0.79 (0–4% clip)`.
+- **Offline Diagnostics (2,500 held-out SF11/12 positions, 1,258 independent SF moves — ALL-TIME RECORDS):**
+  - Policy: **`Top1=42.3%`**, **`Top3=71.9%`**, **`Top5=83.9%`**, **`Rank=3.19`**, `AllT*=1.35` (beats `2h_3`, `2h_2`, `2h_1`, `A19`, and `A12` on every accuracy metric).
+  - Value: **`WDL_NLL=0.679` (`NLL*=0.666`)**, **`Q_MSE=0.2235`** (beats every prior 1h and 2h model by `0.022–0.033` nats: `2h_3=0.712/0.2303`, `2h_1=0.701/0.2286`, `A19=0.711/0.2337`), `Jitter=0.1054`.
+- **Fixed-Node H2H (`pst=1.45, vst=0.90`):**
+  - vs **`run_2h_3`** (prev 2h champion): `2,000n` (60g) **`18W-11L-31D` (`55.83%`, `+41 Elo`, LOS `93.50%`, `Ptnml [1,4,13,11,1]`)**; `10,000n` (40g) **`14W-7L-19D` (`58.75%`, `+61 Elo`, LOS `94.79%`, `Ptnml [1,1,11,4,3]`)** -> Pooled 100g: **`32W-18L-50D` (`57.00%`, `+49 Elo`)**.
+  - vs **`Attempt 19`** (new 1h champion): `2,000n` (60g) **`23W-16L-21D` (`55.83%`, `+41 Elo`, LOS `91.77%`)**; `10,000n` (40g) **`15W-4L-21D` (`63.75%`, `+98 Elo`, LOS `99.96%`, `PairsRatio 6.00`, `Ptnml [0,2,6,11,1]`, zero 0-2 sweeps!)** -> Pooled 100g: **`38W-20L-42D` (`59.00%`, `+63 Elo`)**.
+- **Uncontended `8+0.08` TC Ladder (`-concurrency 1`, `UCI v9` + `--tm-open-curve`, `0` forfeits across 120 games):**
+  - vs full-strength 1-core **`Stockfish 11`** (40g): **`20W-10L-10D` (`62.50%`, `+89 Elo`, LOS `99.72%`, `PairsRatio 8.00`, `Ptnml [0,1,11,5,3]`, zero 0-2 sweeps!)** -> `+45 Elo` over 1h Attempt 19 (`56.25%`).
+  - vs full-strength 1-core **`Stockfish 12 NNUE`** (40g): **`9W-15L-16D` (`42.50%`, `-53 Elo`, `Ptnml [2,7,6,5,0]`)** -> **`+126 Elo` over 1h Attempt 19 (`26.25%`)**, and beats `run_2h_3`'s 20g `40.0%` over double the games.
+  - vs full-strength 1-core **`Stockfish 13 NNUE`** (40g): **`4W-17L-19D` (`33.75%`, `-117 Elo`, `Ptnml [0,13,7,0,0]`, zero 0-2 sweeps across 20 opening pairs!)** (first 20g: `4-9-7` = `37.5%`).
+- **120-Game PGN Blunder Autopsy (`scripts/analyze_games.py`):** Opening mistake rate `4.9%`, middlegame mistake `4.8%` / blunder `1.46%` (`Q_MSE_sf=0.1137`), endgame blunder `0.26%` (**`0/42` losses started in the endgame**!), low-time (`<120ms`) first loss-blunder only `4/42` (`9.5%`) thanks to `--tm-open-curve`.
+
