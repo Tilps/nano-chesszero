@@ -531,8 +531,8 @@ class NativeUciRunner:
             parts = line.split()
             cmd = parts[0]
             if cmd == "uci":
-                print("id name FastLc0RL-NativeCUDA-v5-DAG", flush=True)
-                print("id author FastLc0RL", flush=True)
+                print("id name nano-chesszero-NativeCUDA-v9-DAG", flush=True)
+                print("id author nano-chesszero", flush=True)
                 print("uciok", flush=True)
             elif cmd == "isready":
                 self._ensure_ready()
@@ -620,7 +620,8 @@ def main():
     ap.add_argument("--no-dag", action="store_true")
     ap.add_argument("--no-async", action="store_true")
     ap.add_argument("--telemetry", action="store_true")
-    ap.add_argument("--tm-open-curve", action="store_true")
+    ap.add_argument("--tm-open-curve", action="store_true", help="Enable opening time ramp (now default)")
+    ap.add_argument("--no-tm-open-curve", action="store_true", help="Disable default opening time ramp")
     args = ap.parse_args()
     runner = NativeUciRunner(
         args.ckpt, use_ema=(not args.latest), minibatch=args.minibatch,
@@ -633,7 +634,7 @@ def main():
         cert_beta=args.cert_beta, fp16=(args.fp16 and not args.bf16), fp8=args.fp8,
         spf=args.spf, sp_min_frac=args.sp_min_frac,
         tm_div=args.tm_div, tm_overhead=args.tm_overhead, sp_min_nodes=args.sp_min_nodes,
-        dag_mode=args.dag_mode, telemetry=args.telemetry, tm_open_curve=args.tm_open_curve,
+        dag_mode=args.dag_mode, telemetry=args.telemetry, tm_open_curve=(not args.no_tm_open_curve),
     )
     runner.run_uci()
 

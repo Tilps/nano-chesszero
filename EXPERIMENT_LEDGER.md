@@ -374,5 +374,25 @@
   - `10,000n` (40g): `9W-9L-22D` (`50.00%`, zero 0-2 sweeps). Pooled 100g: **`32W-23L-45D` (`54.50%`, `+31 Elo`)**.
 - **Uncontended `8+0.08` TC (`UCI v9` + `--tm-open-curve`, `pst=1.45, vst=0.90`, `0` forfeits):**
   - vs full-strength 1-core **`Stockfish 11`** (40g): **`17W-12L-11D` (`56.25%`, `+44 Elo`, LOS `89.61%`, `PairsRatio 2.67`, `Ptnml [1,2,9,7,1]`)** -> **`~3544` CCRL 40/15 / `~3607` CCRL Blitz** (first 1-hour model to decisively beat 1-core Stockfish 11, `+50 Elo` over A12's `49.17%`!).
-  - vs full-strength 1-core **`Stockfish 12 NNUE`** (40g): `4W-23L-13D` (`26.25%`).
-- **Next High-EV Move:** Immediately apply this proven `--wd-muon 0.004` fix back to the **2-hour rung (`run_2h_4`)** — since `run_2h_2` and `run_2h_3` were BOTH hampered by `--wd-muon 0.04` over-regularization!
+  - vs full-strength 1-core **`Stockfish 12 NNUE`** (40g): `4W-23L-13D` (`26.25%`, `-179 Elo`).
+
+### 7.4 Ground-Truth Anchor Calibration (`SF12_NNUE_1t` vs `SF11_1t`, `8+0.08`, 60g)
+- Direct head-to-head on our exact Ryzen 9 9950X3D hardware (`Threads=1, Hash=64`, same `uho_eval_2k.pgn` book, `8+0.08`):
+  - **`SF12_NNUE_1t` vs `SF11_1t` (60g):** **`34W-2L-24D` (`76.67%`, `+207 Elo`, LOS `100.00%`, `Ptnml [0,0,4,20,6]`, zero losing pairs)**.
+- Confirms that on this UHO book + `8+0.08` blitz TC, 1-core `SF12 NNUE` is ~**`+207 Elo`** stronger than 1-core `SF11` (explaining why Attempt 19's `+44` vs SF11 / `-179` vs SF12 = `223 Elo` gap and Attempt 15's `-9` / `-241` = `232 Elo` gap are completely consistent, while Attempt 12's early 20g `45%` vs SF12 had run ~1.6σ hot).
+
+### 7.5 `run_2h_4` (`runs/run_2h_4/final.pt`, 2 Hours — NEW 2-HOUR CHAMPION, `--wd-muon 0.004`)
+- **Recipe:** Forward-port of Attempt 19's winning configuration to the 2-hour rung: lean `hybrid_6c2a_128 -> hybrid_6c2a_160` (`3.98M`, `196.4k` real UCI NPS, `grow_frac=0.16`, `grow_lr_scale=0.78`, `grad_clip=1.5`), Goldilocks Moonlight Muon (`--wd-muon 0.004`, `se1/se2` in AdamW, `tac` label smoothing `0.005`), `v12_2h` (`N: 16->24->40->64->96->128`), `wdl_weight=2.0`, 100% pure full games (no `alt-fork`), `resign=0.90 (14%)`, late `sample_reuse 1.25->1.75` after `0.40`, `3M` VRAM replay, `cd_start=0.65`.
+- **Totals:** `7,185.86s`, `454,054` games, `34.96M` moves, **`1,826,133,384` evals (`254,129/s`)**, `48,333` steps, **0 spikes** across all 2 hours, bounded weights (`tac_head max=14.90`, `attns.0.w12 max=7.67`, zero `se2` explosion), late `L(pol=1.253, wdl=0.764, cq=0.072, tac=0.037)`, `gn=0.72–0.79 (0–4% clip)`.
+- **Offline Diagnostics (2,500 held-out SF11/12 positions, 1,258 independent SF moves — ALL-TIME RECORDS):**
+  - Policy: **`Top1=42.3%`**, **`Top3=71.9%`**, **`Top5=83.9%`**, **`Rank=3.19`**, `AllT*=1.35` (beats `2h_3`, `2h_2`, `2h_1`, `A19`, and `A12` on every accuracy metric).
+  - Value: **`WDL_NLL=0.679` (`NLL*=0.666`)**, **`Q_MSE=0.2235`** (beats every prior 1h and 2h model by `0.022–0.033` nats: `2h_3=0.712/0.2303`, `2h_1=0.701/0.2286`, `A19=0.711/0.2337`), `Jitter=0.1054`.
+- **Fixed-Node H2H (`pst=1.45, vst=0.90`):**
+  - vs **`run_2h_3`** (prev 2h champion): `2,000n` (60g) **`18W-11L-31D` (`55.83%`, `+41 Elo`, LOS `93.50%`, `Ptnml [1,4,13,11,1]`)**; `10,000n` (40g) **`14W-7L-19D` (`58.75%`, `+61 Elo`, LOS `94.79%`, `Ptnml [1,1,11,4,3]`)** -> Pooled 100g: **`32W-18L-50D` (`57.00%`, `+49 Elo`)**.
+  - vs **`Attempt 19`** (new 1h champion): `2,000n` (60g) **`23W-16L-21D` (`55.83%`, `+41 Elo`, LOS `91.77%`)**; `10,000n` (40g) **`15W-4L-21D` (`63.75%`, `+98 Elo`, LOS `99.96%`, `PairsRatio 6.00`, `Ptnml [0,2,6,11,1]`, zero 0-2 sweeps!)** -> Pooled 100g: **`38W-20L-42D` (`59.00%`, `+63 Elo`)**.
+- **Uncontended `8+0.08` TC Ladder (`-concurrency 1`, `UCI v9` + `--tm-open-curve`, `0` forfeits across 120 games):**
+  - vs full-strength 1-core **`Stockfish 11`** (40g): **`20W-10L-10D` (`62.50%`, `+89 Elo`, LOS `99.72%`, `PairsRatio 8.00`, `Ptnml [0,1,11,5,3]`, zero 0-2 sweeps!)** -> `+45 Elo` over 1h Attempt 19 (`56.25%`).
+  - vs full-strength 1-core **`Stockfish 12 NNUE`** (40g): **`9W-15L-16D` (`42.50%`, `-53 Elo`, `Ptnml [2,7,6,5,0]`)** -> **`+126 Elo` over 1h Attempt 19 (`26.25%`)**, and beats `run_2h_3`'s 20g `40.0%` over double the games.
+  - vs full-strength 1-core **`Stockfish 13 NNUE`** (40g): **`4W-17L-19D` (`33.75%`, `-117 Elo`, `Ptnml [0,13,7,0,0]`, zero 0-2 sweeps across 20 opening pairs!)** (first 20g: `4-9-7` = `37.5%`).
+- **120-Game PGN Blunder Autopsy (`scripts/analyze_games.py`):** Opening mistake rate `4.9%`, middlegame mistake `4.8%` / blunder `1.46%` (`Q_MSE_sf=0.1137`), endgame blunder `0.26%` (**`0/42` losses started in the endgame**!), low-time (`<120ms`) first loss-blunder only `4/42` (`9.5%`) thanks to `--tm-open-curve`.
+
