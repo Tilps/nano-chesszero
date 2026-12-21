@@ -40,7 +40,7 @@ Every official attempt adheres to strict purity rules:
 
 ### Full-Strength 1-Core Historic Stockfish Ladder (`8+0.08`, `-concurrency 1`, `Threads=1`, `Hash=64`)
 
-All historic Stockfish opponents were compiled directly from official `official-stockfish/Stockfish` release tags (`BMI2`/`AVX2`/`AVX-512` with official embedded NNUE for SF12+) and run at **full strength on 1 Ryzen 9 9950X3D core** (`Hash=64`, zero `UCI_LimitStrength` handicapping), while `nano-chesszero` runs on the **RTX 5090 GPU** (`UCI v9` Raw Dual-Slot `CUDAGraph` + opening time curve). Remember this RTX 5090 vs. 1-core pairing is not calibrated to CCRL standards — the CCRL column is purely a rough local reference anchor:
+All historic Stockfish opponents were compiled directly from official `official-stockfish/Stockfish` release tags (`BMI2`/`AVX2`/`AVX-512` with official embedded NNUE for SF12+) and run at **full strength on 1 Ryzen 9 9950X3D core** (`Hash=64`, zero `UCI_LimitStrength` handicapping), while `nano-chesszero` runs on the **RTX 5090 GPU** (`UCI v9` Raw Dual-Slot `CUDAGraph` + opening time curve). Remember this RTX 5090 vs. 1-core pairing is neither a representative hardware matchup nor calibrated to CCRL standards — historic 1-core Stockfish releases are used purely as a local progress ladder:
 
 #### 2-Hour Rung Champion (`run_2h_4`, `1h 59m 45s` From Scratch)
 
