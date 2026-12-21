@@ -18,6 +18,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 UCI_ENGINE = str(ROOT / "uci_engine.py")
+STDOUT_FILTER_KEYS = (
+    "Score of",
+    "Elo difference",
+    "Elo",
+    "nElo",
+    "LOS:",
+    "Ptnml",
+    "Points:",
+    "Games:",
+    "LLR",
+    "SPRT",
+    "H0",
+    "H1",
+    "Error",
+    "forfeit",
+    "illegal",
+)
 
 
 def _default_fastchess() -> str:
@@ -60,13 +77,15 @@ def make_engine_spec(
     pst: float = 1.45,
     vst: float = 0.90,
     extra_args: str = "",
+    uci_engine: str = UCI_ENGINE,
 ) -> list[str]:
     w_abs = os.path.abspath(weights)
+    eng_abs = os.path.abspath(uci_engine) if uci_engine else UCI_ENGINE
     ex = f" {extra_args.strip()}" if extra_args.strip() else ""
     spec = [
         f"cmd={sys.executable}",
         f"name={tag}_{Path(weights).parent.name}",
-        f"args={UCI_ENGINE} --ckpt {w_abs} --minibatch {minibatch} --pst {pst} --vst {vst}{ex}",
+        f"args={eng_abs} --ckpt {w_abs} --minibatch {minibatch} --pst {pst} --vst {vst}{ex}",
     ]
     if mode == "tc":
         spec.append(f"tc={tc}")
@@ -76,13 +95,42 @@ def make_engine_spec(
     return spec
 
 
-def _opening_flags(book_path: str) -> list[str]:
+def _opening_flags(
+    book_path: str,
+    book_order: str = "sequential",
+    book_plies: int = 0,
+    book_offset: int = 0,
+) -> list[str]:
     p = Path(book_path)
     if p.exists():
         fmt = "epd" if p.suffix.lower() in (".epd", ".fen") else "pgn"
-        return ["-openings", f"file={p.resolve()}", f"format={fmt}", "order=sequential"]
+        flags = ["-openings", f"file={p.resolve()}", f"format={fmt}", f"order={book_order}"]
+        if book_plies > 0:
+            flags.append(f"plies={book_plies}")
+        if book_offset > 0:
+            flags.append(f"start={book_offset + 1}")
+        return flags
     print(f"[WARN] Opening book not found at {p}; playing from standard startpos.", flush=True)
     return []
+
+
+def _sprt_flags(
+    sprt: bool,
+    elo0: float = 0.0,
+    elo1: float = 10.0,
+    alpha: float = 0.05,
+    beta: float = 0.05,
+) -> list[str]:
+    if not sprt:
+        return []
+    return [
+        "-sprt",
+        f"elo0={elo0}",
+        f"elo1={elo1}",
+        f"alpha={alpha}",
+        f"beta={beta}",
+        "model=normalized",
+    ]
 
 
 def run_match_vs_sf(
@@ -105,12 +153,24 @@ def run_match_vs_sf(
     sf_name: str | None = None,
     sf_threads: int = 1,
     sf_hash: int = 64,
+    uci_engine: str = UCI_ENGINE,
+    book_order: str = "sequential",
+    book_plies: int = 0,
+    book_offset: int = 0,
+    seed: int = 0,
+    sprt: bool = False,
+    elo0: float = 0.0,
+    elo1: float = 10.0,
+    alpha: float = 0.05,
+    beta: float = 0.05,
 ):
     if mode == "tc" and concurrency > 1:
         print("[WARN] For uncontended GPU-vs-CPU timed matches, --concurrency 1 is strongly recommended.", flush=True)
 
     cmd = [fastchess_bin]
-    cmd += ["-engine"] + make_engine_spec(weights, "Model", mode, lc0_nodes, tc, minibatch, pst, vst, extra_args)
+    cmd += ["-engine"] + make_engine_spec(
+        weights, "Model", mode, lc0_nodes, tc, minibatch, pst, vst, extra_args, uci_engine=uci_engine,
+    )
 
     sf_tag = sf_name if sf_name else Path(sf_bin).name
     e2 = [f"cmd={os.path.abspath(sf_bin)}", f"name={sf_tag}", f"option.Threads={sf_threads}", f"option.Hash={sf_hash}"]
@@ -122,22 +182,27 @@ def run_match_vs_sf(
         e2 += [f"nodes={sf_nodes}", "tc=inf"]
     cmd += ["-engine"] + e2
 
-    cmd += _opening_flags(book_path)
+    cmd += _opening_flags(book_path, book_order=book_order, book_plies=book_plies, book_offset=book_offset)
+    if seed > 0:
+        cmd += ["-srand", str(seed)]
     cmd += [
         "-rounds", str(rounds), "-games", "2", "-repeat",
         "-concurrency", str(concurrency),
         "-recover",
         "-draw", "movenumber=40", "movecount=8", "score=10",
-        "-resign", "movecount=4", "score=800",
+        "-resign", "movecount=4", "score=800", "twosided=true",
     ]
+    cmd += _sprt_flags(sprt, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta)
     if pgn_out:
         Path(pgn_out).parent.mkdir(parents=True, exist_ok=True)
         cmd += ["-pgnout", f"file={pgn_out}"]
 
-    print(f"Running {rounds * 2} games ({mode}, tc={tc}, conc={concurrency}): Model vs {sf_tag}", flush=True)
+    mode_desc = f"tc={tc}" if mode == "tc" else f"nodes={lc0_nodes}/{sf_nodes}"
+    sprt_desc = f", SPRT[{elo0},{elo1}]" if sprt else ""
+    print(f"Running {rounds * 2} games ({mode}, {mode_desc}, conc={concurrency}{sprt_desc}): Model vs {sf_tag}", flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True)
     for line in proc.stdout.splitlines():
-        if any(k in line for k in ("Score of", "Elo difference", "LOS:", "Ptnml", "Points:", "Games:", "Error", "forfeit", "illegal")):
+        if any(k in line for k in STDOUT_FILTER_KEYS):
             print(" ", line, flush=True)
     if proc.returncode != 0:
         print("  STDERR:", proc.stderr[-800:], flush=True)
@@ -159,28 +224,47 @@ def run_h2h(
     pst: float = 1.45,
     vst: float = 0.90,
     extra_args: str = "",
-    extra_args2: str = "",
+    extra_args2: str | None = None,
+    uci_engine1: str = UCI_ENGINE,
+    uci_engine2: str = UCI_ENGINE,
+    book_order: str = "sequential",
+    book_plies: int = 0,
+    book_offset: int = 0,
+    seed: int = 0,
+    sprt: bool = False,
+    elo0: float = 0.0,
+    elo1: float = 10.0,
+    alpha: float = 0.05,
+    beta: float = 0.05,
 ):
+    ex2 = extra_args if extra_args2 is None else extra_args2
     cmd = [fastchess_bin]
-    for idx, (w, ex) in enumerate(((w1, extra_args), (w2, extra_args2 if extra_args2 else extra_args)), 1):
-        cmd += ["-engine"] + make_engine_spec(w, f"M{idx}", mode, lc0_nodes, tc, minibatch, pst, vst, ex)
+    for idx, (w, ex, eng) in enumerate(((w1, extra_args, uci_engine1), (w2, ex2, uci_engine2)), 1):
+        cmd += ["-engine"] + make_engine_spec(
+            w, f"M{idx}", mode, lc0_nodes, tc, minibatch, pst, vst, ex, uci_engine=eng,
+        )
 
-    cmd += _opening_flags(book_path)
+    cmd += _opening_flags(book_path, book_order=book_order, book_plies=book_plies, book_offset=book_offset)
+    if seed > 0:
+        cmd += ["-srand", str(seed)]
     cmd += [
         "-rounds", str(rounds), "-games", "2", "-repeat",
         "-concurrency", str(concurrency),
         "-recover",
         "-draw", "movenumber=40", "movecount=8", "score=10",
-        "-resign", "movecount=4", "score=800",
+        "-resign", "movecount=4", "score=800", "twosided=true",
     ]
+    cmd += _sprt_flags(sprt, elo0=elo0, elo1=elo1, alpha=alpha, beta=beta)
     if pgn_out:
         Path(pgn_out).parent.mkdir(parents=True, exist_ok=True)
         cmd += ["-pgnout", f"file={pgn_out}"]
 
-    print(f"Running {rounds * 2} H2H games ({mode}, nodes={lc0_nodes}, conc={concurrency})", flush=True)
+    mode_desc = f"tc={tc}" if mode == "tc" else f"nodes={lc0_nodes}"
+    sprt_desc = f", SPRT[{elo0},{elo1}]" if sprt else ""
+    print(f"Running {rounds * 2} H2H games ({mode}, {mode_desc}, conc={concurrency}{sprt_desc})", flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True)
     for line in proc.stdout.splitlines():
-        if any(k in line for k in ("Score of", "Elo difference", "LOS:", "Ptnml", "Points:", "Games:", "Error", "forfeit", "illegal")):
+        if any(k in line for k in STDOUT_FILTER_KEYS):
             print(" ", line, flush=True)
     if proc.returncode != 0:
         print("  STDERR:", proc.stderr[-800:], flush=True)
@@ -191,6 +275,8 @@ def main():
     ap = argparse.ArgumentParser(description="nano-chesszero Fastchess evaluation arena")
     ap.add_argument("--weights", required=True, help="Path to trained .pt checkpoint")
     ap.add_argument("--weights2", default=None, help="Optional second .pt checkpoint for H2H match")
+    ap.add_argument("--uci-engine1", default=UCI_ENGINE, help="Path to UCI engine script for M1 / Model (default: uci_engine.py)")
+    ap.add_argument("--uci-engine2", default=UCI_ENGINE, help="Path to UCI engine script for M2 in H2H (default: uci_engine.py)")
     ap.add_argument("--fastchess", default=_default_fastchess(), help="Path to fastchess binary")
     ap.add_argument("--sf-bin", default=_default_sf(), help="Path to Stockfish binary (default: full-strength 1-core)")
     ap.add_argument("--sf-name", default=None, help="Display name for Stockfish opponent")
@@ -199,6 +285,15 @@ def main():
     ap.add_argument("--sf-hash", type=int, default=64)
     ap.add_argument("--sf-nodes", type=int, default=1000)
     ap.add_argument("--book", default=_default_book(), help="Held-out opening book (.pgn or .epd)")
+    ap.add_argument("--book-order", choices=["sequential", "random"], default="sequential", help="Opening book traversal order")
+    ap.add_argument("--book-plies", type=int, default=0, help="Max plies from PGN opening book (0 = omit/default)")
+    ap.add_argument("--book-offset", type=int, default=0, help="0-based opening book offset (passes start=offset+1 if >0)")
+    ap.add_argument("--seed", type=int, default=0, help="Random seed for fastchess (-srand, omitted if 0)")
+    ap.add_argument("--sprt", action="store_true", help="Enable fastchess pentanomial normalized SPRT stopping")
+    ap.add_argument("--elo0", type=float, default=0.0, help="SPRT H0 nElo bound (default: 0.0)")
+    ap.add_argument("--elo1", type=float, default=10.0, help="SPRT H1 nElo bound (default: 10.0)")
+    ap.add_argument("--alpha", type=float, default=0.05, help="SPRT Type-I error rate alpha (default: 0.05)")
+    ap.add_argument("--beta", type=float, default=0.05, help="SPRT Type-II error rate beta (default: 0.05)")
     ap.add_argument("--mode", default="tc", choices=["tc", "nodes"])
     ap.add_argument("--tc", default="8+0.08")
     ap.add_argument("--lc0-nodes", type=int, default=2000)
@@ -208,7 +303,7 @@ def main():
     ap.add_argument("--pst", type=float, default=1.45)
     ap.add_argument("--vst", type=float, default=0.90)
     ap.add_argument("--extra-args", default="")
-    ap.add_argument("--extra-args2", default="")
+    ap.add_argument("--extra-args2", default=None, help="Optional extra UCI args for M2 (defaults to --extra-args if omitted)")
     ap.add_argument("--pgn-out", default=None)
     args = ap.parse_args()
 
@@ -222,6 +317,11 @@ def main():
             concurrency=args.concurrency, pgn_out=args.pgn_out,
             minibatch=args.minibatch, pst=args.pst, vst=args.vst,
             extra_args=args.extra_args, extra_args2=args.extra_args2,
+            uci_engine1=args.uci_engine1, uci_engine2=args.uci_engine2,
+            book_order=args.book_order, book_plies=args.book_plies,
+            book_offset=args.book_offset, seed=args.seed,
+            sprt=args.sprt, elo0=args.elo0, elo1=args.elo1,
+            alpha=args.alpha, beta=args.beta,
         )
     else:
         if not Path(args.sf_bin).exists() and shutil.which(args.sf_bin) is None:
@@ -233,6 +333,11 @@ def main():
             pgn_out=args.pgn_out, minibatch=args.minibatch, pst=args.pst, vst=args.vst,
             extra_args=args.extra_args, sf_name=args.sf_name,
             sf_threads=args.sf_threads, sf_hash=args.sf_hash,
+            uci_engine=args.uci_engine1,
+            book_order=args.book_order, book_plies=args.book_plies,
+            book_offset=args.book_offset, seed=args.seed,
+            sprt=args.sprt, elo0=args.elo0, elo1=args.elo1,
+            alpha=args.alpha, beta=args.beta,
         )
 
 

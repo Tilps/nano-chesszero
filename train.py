@@ -73,6 +73,11 @@ class SelfPlayConfig(ctypes.Structure):
         ("compute_leaf_tac", ctypes.c_int),
         ("num_threads", ctypes.c_int),
         ("seed", ctypes.c_uint64),
+        ("deblunder_visit_gate", ctypes.c_int),
+        ("soft_min_n", ctypes.c_int),
+        ("q_blend_swing_thresh", ctypes.c_float),
+        ("q_blend_swing_val", ctypes.c_float),
+        ("gumbel_backweight", ctypes.c_int),
     ]
 
 
@@ -125,7 +130,10 @@ SAMPLE_DTYPE = np.dtype(
         ("child_q_count", np.uint8),
         ("has_opp_move", np.uint8),
         ("opp_move_flat", np.uint16),
-        ("pad", np.uint8, (8,)),
+        ("tac2", np.uint64, (6,)),
+        ("future_board_2", np.uint8, (64,)),
+        ("has_fut2", np.uint8),
+        ("pad", np.uint8, (7,)),
     ],
     align=True,
 )
@@ -136,9 +144,13 @@ def load_lib() -> ctypes.CDLL:
     lib = ctypes.CDLL(str(lib_path))
     lib.sp_sizeof_packed_board.restype = ctypes.c_int
     lib.sp_sizeof_train_sample.restype = ctypes.c_int
+    lib.sp_sizeof_config.restype = ctypes.c_int
     lib.sp_max_legal.restype = ctypes.c_int
     assert lib.sp_sizeof_packed_board() == PACKED_BYTES
     assert lib.sp_max_legal() == MAX_LEGAL
+    assert lib.sp_sizeof_config() == ctypes.sizeof(SelfPlayConfig), (
+        f"SelfPlayConfig size mismatch: C++={lib.sp_sizeof_config()} vs ctypes={ctypes.sizeof(SelfPlayConfig)}"
+    )
     assert lib.sp_sizeof_train_sample() == SAMPLE_DTYPE.itemsize, (
         f"TrainSample size mismatch: C++={lib.sp_sizeof_train_sample()} vs numpy={SAMPLE_DTYPE.itemsize}"
     )
@@ -173,19 +185,35 @@ def load_lib() -> ctypes.CDLL:
 
 class GpuReplayBuffer:
     """Zero-stall GPU-resident KataGo dynamic-window ring buffer (~1.17 GB VRAM for 1.5M samples)."""
-    def __init__(self, capacity: int = 1_500_000, min_window: int = 32_768, window_scale: float = 12.0):
+    def __init__(
+        self,
+        capacity: int = 1_500_000,
+        min_window: int = 32_768,
+        window_scale: float = 12.0,
+        use_st_val: bool = False,
+        use_fut2_aux: bool = False,
+        use_tac2_aux: bool = False,
+        recency_pow: float = 1.0,
+    ):
         self.cap = capacity
         self.min_window = min_window
         self.window_scale = window_scale
+        self.use_st_val = use_st_val
+        self.use_fut2_aux = use_fut2_aux
+        self.use_tac2_aux = use_tac2_aux
+        self.recency_pow = float(recency_pow)
         self.board = torch.empty((capacity, PACKED_BYTES), dtype=torch.uint8, device="cuda")
         self.pol_idx = torch.empty((capacity, MAX_POLICY_SPARSE), dtype=torch.uint16, device="cuda")
         self.pol_prob = torch.empty((capacity, MAX_POLICY_SPARSE), dtype=torch.float16, device="cuda")
         self.has_policy = torch.empty((capacity,), dtype=torch.uint8, device="cuda")
         self.wdl_target = torch.empty((capacity, 3), dtype=torch.float16, device="cuda")
         self.soft_wdl = torch.empty((capacity, 3), dtype=torch.float16, device="cuda")
-        self.st_wdl = torch.empty((capacity, 3), dtype=torch.float16, device="cuda")
+        self.st_wdl = torch.empty((capacity, 3), dtype=torch.float16, device="cuda") if use_st_val else None
         self.mlh = torch.empty((capacity,), dtype=torch.float16, device="cuda")
         self.future_board = torch.empty((capacity, 64), dtype=torch.uint8, device="cuda")
+        self.future_board_2 = torch.empty((capacity, 64), dtype=torch.uint8, device="cuda") if use_fut2_aux else None
+        self.has_fut2 = torch.empty((capacity,), dtype=torch.uint8, device="cuda") if use_fut2_aux else None
+        self.tac2 = torch.empty((capacity, 48), dtype=torch.uint8, device="cuda") if use_tac2_aux else None
         self.child_q_idx = torch.empty((capacity, MAX_CHILD_Q), dtype=torch.uint16, device="cuda")
         self.child_q_val = torch.empty((capacity, MAX_CHILD_Q), dtype=torch.float16, device="cuda")
         self.child_q_wt = torch.empty((capacity, MAX_CHILD_Q), dtype=torch.float16, device="cuda")
@@ -203,9 +231,16 @@ class GpuReplayBuffer:
         self.has_policy[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_policy"])), non_blocking=True)
         self.wdl_target[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["wdl_target"])).half(), non_blocking=True)
         self.soft_wdl[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["soft_wdl"])).half(), non_blocking=True)
-        self.st_wdl[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["z_wdl"])).half(), non_blocking=True)
+        if self.st_wdl is not None:
+            self.st_wdl[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["z_wdl"])).half(), non_blocking=True)
         self.mlh[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["mlh"])).half(), non_blocking=True)
         self.future_board[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["future_board"])), non_blocking=True)
+        if self.future_board_2 is not None:
+            self.future_board_2[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["future_board_2"])), non_blocking=True)
+            self.has_fut2[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_fut2"])), non_blocking=True)
+        if self.tac2 is not None:
+            t2_u8 = np.ascontiguousarray(arr["tac2"]).view(np.uint8).reshape(len(arr), 48)
+            self.tac2[dst_start:end].copy_(torch.from_numpy(t2_u8), non_blocking=True)
         self.child_q_idx[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["child_q_idx"])), non_blocking=True)
         self.child_q_val[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["child_q_val"])).half(), non_blocking=True)
         self.child_q_wt[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["child_q_wt"])).half(), non_blocking=True)
@@ -241,7 +276,11 @@ class GpuReplayBuffer:
     @torch.no_grad()
     def sample_tensors(self, batch_size: int):
         w = self.active_window()
-        offsets = torch.randint(0, w, (batch_size,), device="cuda", dtype=torch.int64)
+        if self.recency_pow == 1.0:
+            offsets = torch.randint(0, w, (batch_size,), device="cuda", dtype=torch.int64)
+        else:
+            u = torch.rand((batch_size,), device="cuda", dtype=torch.float32)
+            offsets = (u.pow(self.recency_pow) * w).to(torch.int64).clamp(0, w - 1)
         idx = (self.write_pos - 1 - offsets) % self.cap
         return (
             self.board.index_select(0, idx),
@@ -250,7 +289,7 @@ class GpuReplayBuffer:
             self.has_policy.index_select(0, idx).float(),
             self.wdl_target.index_select(0, idx).float(),
             self.soft_wdl.index_select(0, idx).float(),
-            self.st_wdl.index_select(0, idx).float(),
+            self.st_wdl.index_select(0, idx).float() if self.st_wdl is not None else None,
             self.mlh.index_select(0, idx).float(),
             self.future_board.index_select(0, idx).to(torch.int64),
             self.child_q_idx.index_select(0, idx).to(torch.int64),
@@ -258,6 +297,9 @@ class GpuReplayBuffer:
             self.child_q_wt.index_select(0, idx).float(),
             self.has_opp_move.index_select(0, idx).float(),
             self.opp_move_flat.index_select(0, idx).to(torch.int64),
+            self.future_board_2.index_select(0, idx).to(torch.int64) if self.future_board_2 is not None else None,
+            self.has_fut2.index_select(0, idx).float() if self.has_fut2 is not None else None,
+            self.tac2.index_select(0, idx) if self.tac2 is not None else None,
         )
 
 
@@ -438,6 +480,22 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 16, 128, 0.35, 6, args.td_lambda)
 
+    if args.schedule == "v13_2h":
+        # 2h fresh-chess schedule: early N=128 at f=0.60, zero synthetic end/mid after f=0.30 (88% open / 12% startpos)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.03:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.10:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.30:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 48, 48, args.p_full, 8, args.td_lambda)
+        elif frac < 0.45:
+            return (0.00, 0.00, 0.88, 0.12, 260, rt, 0.36, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.60:
+            return (0.00, 0.00, 0.88, 0.12, 260, rt, 0.35, 96, 96, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.00, 0.00, 0.88, 0.12, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
+
     if args.schedule == "v12_2h":
         # 2-hour rung schedule: fast early volume -> deep tactical middlegame finish (N: 16->24->40->64->96->128)
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -453,6 +511,20 @@ def get_curriculum_stage(frac: float, args) -> tuple:
             return (0.03, 0.05, 0.70, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 6, args.td_lambda)
         else:
             return (0.03, 0.05, 0.70, 0.22, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
+
+    if args.schedule == "v7_fresh":
+        # Fresh-chess v7: N=64 @ f=0.58, zero synthetic end/mid after f=0.35 (88% open / 12% startpos)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.35:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.58:
+            return (0.00, 0.00, 0.88, 0.12, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.00, 0.00, 0.88, 0.12, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
 
     if args.schedule == "v11_deep":
         # Deeper middlegame tactical search (N: 16 -> 24 -> 40 -> 64 -> 96) + calibrated resign from 0.12
@@ -592,7 +664,7 @@ def compute_loss(
     has_policy: torch.Tensor,
     wdl_target: torch.Tensor,
     soft_wdl: torch.Tensor,
-    st_wdl: torch.Tensor,
+    st_wdl: torch.Tensor | None,
     mlh_target: torch.Tensor,
     fut_target: torch.Tensor,
     cq_idx: torch.Tensor,
@@ -601,6 +673,9 @@ def compute_loss(
     tac_target: torch.Tensor | None = None,
     has_opp: torch.Tensor | None = None,
     opp_target: torch.Tensor | None = None,
+    fut2_target: torch.Tensor | None = None,
+    has_fut2: torch.Tensor | None = None,
+    tac2_target: torch.Tensor | None = None,
     use_aux: bool = True,
     surprise_alpha: float = 0.0,
     wdl_weight: float = 1.5,
@@ -666,7 +741,7 @@ def compute_loss(
             loss_opp = (opp_ce * has_opp).sum() / has_opp.sum().clamp_min(1.0)
             total = total + 0.15 * loss_opp
 
-        if "st_val" in out:
+        if "st_val" in out and st_wdl is not None:
             log_st = F.log_softmax(out["st_val"].float(), dim=-1)
             loss_st = -(st_wdl * log_st).sum(dim=-1).mean()
             total = total + 0.50 * loss_st
@@ -679,6 +754,18 @@ def compute_loss(
                 err_tgt = (q_pred - q_tgt).pow(2).clamp(0.0, 2.0)
             loss_err = F.smooth_l1_loss(out["err"].float(), err_tgt, beta=0.1)
             total = total + 0.25 * loss_err
+
+        if fut2_target is not None and has_fut2 is not None and "fut2" in out:
+            f2_ce = F.cross_entropy(
+                out["fut2"].float().reshape(-1, 13), fut2_target.reshape(-1), reduction="none"
+            ).view(-1, 64).mean(dim=1)
+            loss_fut2 = (f2_ce * has_fut2).sum() / has_fut2.sum().clamp_min(1.0)
+            total = total + 0.15 * loss_fut2
+
+        if tac2_target is not None and "tac2" in out:
+            tac2_smooth = tac2_target * 0.99 + 0.005
+            loss_tac2 = F.binary_cross_entropy_with_logits(out["tac2"].float(), tac2_smooth)
+            total = total + 0.15 * loss_tac2
 
     return total, torch.stack([
         total.detach(), loss_pol.detach(), loss_wdl.detach(), loss_mlh.detach(),
@@ -696,10 +783,13 @@ def main():
     ap.add_argument("--opp-aux", action="store_true", help="Predict opponent reply move on ply t+1 as aux head (0ms eval cost)")
     ap.add_argument("--err-head", action="store_true", help="Train self-supervised value error head eval.e for uncertainty_weighting + F4b")
     ap.add_argument("--st-val-aux", action="store_true", help="Train KataGo +10-ply short-term tactical WDL aux head (0ms eval cost)")
+    ap.add_argument("--fut2-aux", action="store_true", help="Predict board occupancy +2 plies ahead as aux head (0ms eval cost)")
+    ap.add_argument("--tac2-aux", action="store_true", help="Predict 6 pure-rules multi-attack/hanging planes as aux head (0ms eval cost)")
     ap.add_argument("--play-noise", type=float, default=1.0, help="Gumbel play-noise weight after temp_plies (1.0=standard, 0.2=clean GM play)")
     ap.add_argument("--fp16-infer", action="store_true", help="Use FP16 for self-play inference shadow model")
     ap.add_argument("--fp8-infer", action="store_true", help="Use Blackwell FP8 (torch._scaled_mm) for self-play inference Linear layers")
-    ap.add_argument("--max-autotune", action="store_true", help="Use Conv-BN fusion + torch.compile(mode='max-autotune') for +20% self-play inference speed")
+    ap.add_argument("--max-autotune", action="store_true", help="Use Conv-BN fusion + max-autotune compilation for self-play inference")
+    ap.add_argument("--no-sp-cudagraph", action="store_true", help="Disable raw dual-slot torch.cuda.CUDAGraph() in self-play inference (fallback to legacy torch.compile)")
     ap.add_argument("--grow-arch", type=str, default="", help="Comma-separated target arch(s) for exact Net2WiderNet mid-run width growth (e.g. hybrid_6c2a_160)")
     ap.add_argument("--grow-frac", type=str, default="0.33", help="Comma-separated wall-time fractions to trigger each --grow-arch stage")
     ap.add_argument("--grow-lr-scale", type=float, default=0.90, help="LR multiplier applied per growth stage")
@@ -713,7 +803,14 @@ def main():
     ap.add_argument("--n-full", type=int, default=24)
     ap.add_argument("--p-full", type=float, default=1.0)
     ap.add_argument("--gumbel-m", type=int, default=12)
+    ap.add_argument("--gumbel-c-visit", type=float, default=50.0, help="Gumbel c_visit constant")
     ap.add_argument("--gumbel-c-scale", type=float, default=0.50, help="Gumbel sigma scale (0.5 matches Danihelka [0,1] for q in [-1,1])")
+    ap.add_argument("--gumbel-backweight", action="store_true", help="Allocate 15%/20%/25%/40% halving budget across Gumbel stages")
+    ap.add_argument("--deblunder-visit-gate", action="store_true", help="Compute ApplyDeblunder best_q only over children with n >= max(3, max_n/4) or best_n_ci")
+    ap.add_argument("--soft-min-n", type=int, default=1, help="Min child visits to include in soft_wdl softmax (fallback to all visited if none qualify)")
+    ap.add_argument("--soft-beta", type=float, default=3.0, help="Post-hoc SoftTarget softmax temperature beta")
+    ap.add_argument("--q-blend-swing-thresh", type=float, default=0.0, help="If >0 and |z_wl - soft_wl| > thresh, override q_blend to --q-blend-swing-val")
+    ap.add_argument("--q-blend-swing-val", type=float, default=0.10, help="Override q_blend value on tactical swings")
     ap.add_argument("--sp-cpuct", type=float, default=1.50, help="Self-play internal PUCT c_puct")
     ap.add_argument("--sp-resign-frac", type=float, default=0.0, help="Wall-time frac to enable calibrated resign (0=disabled)")
     ap.add_argument("--sp-resign-thresh", type=float, default=0.95, help="Resign |Q| threshold when enabled")
@@ -736,17 +833,23 @@ def main():
     ap.add_argument("--sample-reuse-late", type=float, default=0.0, help="Optional late-run sample_reuse after --reuse-late-frac")
     ap.add_argument("--reuse-late-frac", type=float, default=0.36)
     ap.add_argument("--replay-cap", type=int, default=1_500_000)
+    ap.add_argument("--replay-recency-pow", type=float, default=1.0, help="Replay offset sampling power (1.0=uniform, >1.0 weights recent samples higher)")
     ap.add_argument("--window-scale", type=float, default=12.0, help="KataGo growing window coefficient")
     ap.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
     ap.add_argument("--lr-muon", type=float, default=0.015)
     ap.add_argument("--wd-muon", type=float, default=0.004, help="Decoupled weight decay on Muon trunk matrices (prevents weight explosion without over-regularizing)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
+    ap.add_argument("--wd-adam", type=float, default=1e-4, help="Decoupled weight decay for AdamW parameter groups")
+    ap.add_argument("--val-wd", type=float, default=0.0, help="Decoupled AdamW weight decay specifically for val_proj/val_fc (0.0=use --wd-adam)")
     ap.add_argument("--ema-decay", type=float, default=0.995)
+    ap.add_argument("--ema-decay-cd", type=float, default=0.0, help="EMA decay during cooldown (0.0=keep --ema-decay; >0 ramps SWA decay during cooldown)")
     ap.add_argument("--no-swa-reset", action="store_true")
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "pcr1"])
+    ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
+    ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--save-every", type=float, default=900.0)
@@ -755,17 +858,47 @@ def main():
     t_start = time.perf_counter()
     run_dir = Path(args.run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
 
-    # 1. Build models
+    # 1. Build models (with optional --resume-ckpt continuation support)
+    resume_ckpt = None
+    if args.resume_ckpt:
+        resume_ckpt = torch.load(args.resume_ckpt, map_location="cuda", weights_only=False)
+        ckpt_args = resume_ckpt.get("args", {})
+        ckpt_arch = ckpt_args.get("arch", "")
+        if ckpt_arch and ckpt_arch != args.arch:
+            print(f"[RESUME] Adopting checkpoint arch={ckpt_arch} (was {args.arch})", flush=True)
+            args.arch = ckpt_arch
+    (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
+
     is_nhwc = args.arch.startswith("hybrid")
     model = build_model(args.arch, in_c=args.in_c, use_tac_aux=args.tac_aux, use_opp_aux=args.opp_aux,
-                        use_err_head=args.err_head, use_st_val=args.st_val_aux).cuda()
+                        use_err_head=args.err_head, use_st_val=args.st_val_aux,
+                        use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
+    ema_model = copy.deepcopy(model).eval()
+
+    if resume_ckpt is not None:
+        def _load_state_flex(mod: nn.Module, sd: dict, tag: str) -> None:
+            try:
+                mod.load_state_dict(sd, strict=True)
+            except RuntimeError:
+                res = mod.load_state_dict(sd, strict=False)
+                print(
+                    f"[RESUME] {tag} loaded with strict=False (missing={len(res.missing_keys)}, unexpected={len(res.unexpected_keys)})",
+                    flush=True,
+                )
+        _load_state_flex(model, resume_ckpt["model"], "model")
+        _load_state_flex(ema_model, resume_ckpt.get("ema", resume_ckpt["model"]), "ema")
+        print(
+            f"[RESUME] Loaded {args.resume_ckpt} (ckpt_steps={resume_ckpt.get('steps', 0)}, start_frac={args.resume_start_frac:.3f})",
+            flush=True,
+        )
+        del resume_ckpt
+
     n_params = sum(p.numel() for p in model.parameters())
     print(f"[INIT] arch={args.arch} in_c={args.in_c} tac_aux={args.tac_aux} params={n_params/1e6:.2f}M "
           f"mode={'Gumbel' if args.mode else 'PUCT'} opt={args.opt} dur={args.duration:.0f}s "
@@ -774,7 +907,6 @@ def main():
 
     infer_dtype = torch.float16 if (args.fp16_infer and not args.fp8_infer) else torch.bfloat16
     unpacker = BitboardUnpacker(in_c=args.in_c).cuda()
-    arange_legal = torch.arange(MAX_LEGAL, device="cuda", dtype=torch.int64).unsqueeze(0)
 
     class FusedInfer(nn.Module):
         def __init__(self, unp, core, nhwc, dt):
@@ -783,6 +915,7 @@ def main():
             self.core = core
             self.nhwc = nhwc
             self.dt = dt
+            self.register_buffer("arange_legal", torch.arange(MAX_LEGAL, dtype=torch.int64).unsqueeze(0))
 
         def forward(self, b_u8, leg_u16, leg_cnt_u16):
             x = self.unp(b_u8, dtype=self.dt)
@@ -792,7 +925,7 @@ def main():
             li = leg_u16.to(torch.int64)
             lc = leg_cnt_u16.to(torch.int64).unsqueeze(1)
             leg_logits = pol_1858.float().gather(1, li)
-            leg_logits = leg_logits.masked_fill(arange_legal >= lc, -1e9)
+            leg_logits = leg_logits.masked_fill(self.arange_legal >= lc, -1e9)
             leg_probs = F.softmax(leg_logits, dim=-1)
             wdl_probs = F.softmax(wdl_logits.float(), dim=-1)
             return leg_probs, wdl_probs
@@ -805,24 +938,53 @@ def main():
         if args.fp8_infer:
             n_fp8 = convert_to_fp8_infer(im, out_dtype=infer_dtype)
             print(f"[FP8] Converted {n_fp8} trunk Linear layers to Blackwell FP8 (_scaled_mm)", flush=True)
-        elif args.max_autotune:
+        elif args.max_autotune or (not args.no_sp_cudagraph):
             fused_syncer = FusedInferSyncer(im, cur_model, is_nhwc)
-            print(f"[FUSE] Fused {len(fused_syncer.fused_pairs)} Conv+BN pairs for max-autotune self-play infer", flush=True)
+            print(f"[FUSE] Fused {len(fused_syncer.fused_pairs)} Conv+BN pairs for self-play infer", flush=True)
         eu = FastEmaUpdater(cur_ema, cur_model)
         tc = torch.compile(cur_model.forward_train)
-        fim = FusedInfer(unpacker, im, is_nhwc, infer_dtype).eval()
-        ic = torch.compile(fim, mode=("max-autotune" if args.max_autotune else "reduce-overhead"))
-        if args.opt == "muon":
-            o = MuonAdamW(cur_model, lr_muon=args.lr_muon * lr_mult, lr_adam=args.lr_adam * lr_mult,
-                          weight_decay=1e-4, weight_decay_muon=args.wd_muon)
+        fim = FusedInfer(unpacker, im, is_nhwc, infer_dtype).cuda().eval()
+        if not args.no_sp_cudagraph:
+            ic = torch.compile(fim, mode="max-autotune-no-cudagraphs")
         else:
-            o = torch.optim.AdamW(cur_model.parameters(), lr=args.lr_adam * lr_mult, betas=(0.9, 0.98), weight_decay=1e-4, fused=True)
+            ic = torch.compile(fim, mode=("max-autotune" if args.max_autotune else "reduce-overhead"))
+        if args.opt == "muon":
+            o = MuonAdamW(
+                cur_model,
+                lr_muon=args.lr_muon * lr_mult,
+                lr_adam=args.lr_adam * lr_mult,
+                weight_decay=args.wd_adam,
+                weight_decay_muon=args.wd_muon,
+                weight_decay_val=args.val_wd,
+            )
+        else:
+            if args.val_wd > 0.0:
+                val_p, other_p = [], []
+                for n, p in cur_model.named_parameters():
+                    if not p.requires_grad:
+                        continue
+                    if p.ndim >= 2 and "norm" not in n and "bias" not in n and ("val_proj" in n or "val_fc" in n or "val_q" in n):
+                        val_p.append(p)
+                    else:
+                        other_p.append(p)
+                o = torch.optim.AdamW(
+                    [
+                        {"params": other_p, "weight_decay": args.wd_adam},
+                        {"params": val_p, "weight_decay": args.val_wd},
+                    ],
+                    lr=args.lr_adam * lr_mult,
+                    betas=(0.9, 0.98),
+                    fused=True,
+                )
+            else:
+                o = torch.optim.AdamW(
+                    cur_model.parameters(),
+                    lr=args.lr_adam * lr_mult,
+                    betas=(0.9, 0.98),
+                    weight_decay=args.wd_adam,
+                    fused=True,
+                )
         return im, fused_syncer, eu, tc, fim, ic, o
-
-    ema_model = copy.deepcopy(model).eval()
-    infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt = build_runtime(
-        model, ema_model, lr_mult=1.0
-    )
 
     grow_stages = []
     if args.grow_arch.strip():
@@ -833,7 +995,20 @@ def main():
         print(f"[GROW] Scheduled exact Net2WiderNet stages: {grow_stages} (lr_scale={args.grow_lr_scale}, std={args.grow_init_std})", flush=True)
     next_grow_idx = 0
     grow_lr_mult = 1.0
+    if args.resume_ckpt and args.resume_start_frac > 0.0:
+        while next_grow_idx < len(grow_stages) and grow_stages[next_grow_idx][0] <= args.resume_start_frac:
+            grow_lr_mult *= args.grow_lr_scale
+            next_grow_idx += 1
+        if next_grow_idx > 0:
+            print(
+                f"[RESUME] Skipped {next_grow_idx} pre-growth stage(s) <= {args.resume_start_frac:.3f} (grow_lr_mult={grow_lr_mult:.3f})",
+                flush=True,
+            )
     grow_step_start = -10000
+
+    infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt = build_runtime(
+        model, ema_model, lr_mult=grow_lr_mult
+    )
 
     def set_lr(scale: float):
         if args.opt == "muon":
@@ -862,7 +1037,8 @@ def main():
     lib = load_lib()
     G_bank = max(64, args.num_games // 2)
     engs = []
-    cur_stage = get_curriculum_stage(0.0, args)
+    init_frac = min(1.0, max(0.0, args.resume_start_frac))
+    cur_stage = get_curriculum_stage(init_frac, args)
     for b_idx in range(2):
         sp_cfg = SelfPlayConfig(
             mode=args.mode,
@@ -878,9 +1054,9 @@ def main():
             forced_k=2.0,
             p6_blunder_tau=0.15,
             gumbel_m=args.gumbel_m,
-            gumbel_c_visit=50.0,
+            gumbel_c_visit=args.gumbel_c_visit,
             gumbel_c_scale=args.gumbel_c_scale,
-            soft_beta=3.0,
+            soft_beta=args.soft_beta,
             deblunder_tau=0.18,
             q_blend=args.q_blend,
             td_lambda=args.td_lambda,
@@ -896,6 +1072,11 @@ def main():
             compute_leaf_tac=1 if args.in_c == 53 else 0,
             num_threads=args.threads,
             seed=args.seed + b_idx * 1_000_003,
+            deblunder_visit_gate=1 if args.deblunder_visit_gate else 0,
+            soft_min_n=max(1, args.soft_min_n),
+            q_blend_swing_thresh=args.q_blend_swing_thresh,
+            q_blend_swing_val=args.q_blend_swing_val,
+            gumbel_backweight=1 if args.gumbel_backweight else 0,
         )
         e = lib.sp_create(G_bank, ctypes.byref(sp_cfg))
         if args.fens and Path(args.fens).exists():
@@ -922,24 +1103,57 @@ def main():
     d_legal_cnt = [torch.empty((G_bank,), dtype=torch.uint16, device="cuda") for _ in range(2)]
 
     pop_buf = np.empty(65536, dtype=SAMPLE_DTYPE)
-    replay = GpuReplayBuffer(capacity=args.replay_cap, min_window=32_768, window_scale=args.window_scale)
+    replay = GpuReplayBuffer(
+        capacity=args.replay_cap,
+        min_window=32_768,
+        window_scale=args.window_scale,
+        use_st_val=args.st_val_aux,
+        use_fut2_aux=args.fut2_aux,
+        use_tac2_aux=args.tac2_aux,
+        recency_pow=args.replay_recency_pow,
+    )
 
-    # Warmup fused inference CUDA graph on sp_stream
-    with torch.cuda.stream(sp_stream), torch.no_grad():
-        for s in range(2):
-            d_boards[s].zero_()
-            d_legal_idx[s].zero_()
-            d_legal_cnt[s].fill_(1)
-        for _ in range(5):
-            _ = infer_compiled(d_boards[0], d_legal_idx[0], d_legal_cnt[0])
-        sp_stream.synchronize()
-    print(f"[WARMUP] 2-bank async CUDA-Graph + VRAM Replay ({args.replay_cap//1000}k) ready at t={time.perf_counter()-t_start:.1f}s", flush=True)
+    sp_graphs = [None, None]
+
+    def capture_sp_graphs():
+        nonlocal sp_graphs
+        sp_graphs = [None, None]
+        torch.cuda.synchronize()
+        with torch.cuda.stream(sp_stream), torch.no_grad():
+            for s in range(2):
+                h_boards[s].zero_()
+                h_legal_idx[s].zero_()
+                h_legal_cnt[s].fill_(1)
+                d_boards[s].zero_()
+                d_legal_idx[s].zero_()
+                d_legal_cnt[s].fill_(1)
+            for _ in range(5):
+                _ = infer_compiled(d_boards[0], d_legal_idx[0], d_legal_cnt[0])
+            sp_stream.synchronize()
+            if not args.no_sp_cudagraph:
+                for s in range(2):
+                    g = torch.cuda.CUDAGraph()
+                    with torch.cuda.graph(g, stream=sp_stream):
+                        d_boards[s].copy_(h_boards[s], non_blocking=True)
+                        d_legal_idx[s].copy_(h_legal_idx[s], non_blocking=True)
+                        d_legal_cnt[s].copy_(h_legal_cnt[s], non_blocking=True)
+                        lp, wp = infer_compiled(d_boards[s], d_legal_idx[s], d_legal_cnt[s])
+                        h_legal_probs[s].copy_(lp, non_blocking=True)
+                        h_wdl[s].copy_(wp, non_blocking=True)
+                    sp_graphs[s] = g
+                sp_stream.synchronize()
+
+    capture_sp_graphs()
+    cg_tag = "Dual-Slot Raw CUDAGraph" if (not args.no_sp_cudagraph) else "torch.compile fallback"
+    print(f"[WARMUP] 2-bank async {cg_tag} + VRAM Replay ({args.replay_cap//1000}k) ready at t={time.perf_counter()-t_start:.1f}s", flush=True)
 
     def launch_sp_gpu(slot: int, B: int):
-        if B < G_bank:
-            h_boards[slot][B:G_bank] = h_boards[slot][0]
-            h_legal_idx[slot][B:G_bank] = h_legal_idx[slot][0]
-            h_legal_cnt[slot][B:G_bank] = h_legal_cnt[slot][0]
+        g = sp_graphs[slot]
+        if g is not None:
+            with torch.cuda.stream(sp_stream):
+                g.replay()
+                sp_events[slot].record(sp_stream)
+            return
         with torch.cuda.stream(sp_stream), torch.no_grad():
             d_boards[slot].copy_(h_boards[slot], non_blocking=True)
             d_legal_idx[slot].copy_(h_legal_idx[slot], non_blocking=True)
@@ -955,6 +1169,10 @@ def main():
     last_save_t = t_start
     last_sync_step = 0
     swa_reset_done = args.no_swa_reset
+    swa_cd_steps = 0
+    inflight_slot = -1
+    inflight_B = 0
+    next_slot = 0
     t_sp_acc = 0.0
     t_tr_acc = 0.0
     t_sel_acc = 0.0
@@ -970,6 +1188,23 @@ def main():
     prev_steps = 0
     prev_samples = 0
     metrics_log = []
+
+    def drain_sp_pipeline():
+        nonlocal inflight_slot, inflight_B, t_gpuw_acc, t_bp_acc, t_sp_acc
+        if inflight_slot >= 0:
+            td0 = time.perf_counter()
+            if inflight_B > 0:
+                sp_events[inflight_slot].synchronize()
+                t_gpuw_acc += time.perf_counter() - td0
+                tb0 = time.perf_counter()
+                lib.sp_step_backprop(
+                    engs[inflight_slot], inflight_B, h_game_ids[inflight_slot].data_ptr(),
+                    h_legal_probs[inflight_slot].data_ptr(), h_wdl[inflight_slot].data_ptr(),
+                )
+                t_bp_acc += time.perf_counter() - tb0
+            inflight_slot = -1
+            inflight_B = 0
+            t_sp_acc += time.perf_counter() - td0
 
     def get_combined_stats():
         tot = SelfPlayStats()
@@ -1009,7 +1244,7 @@ def main():
             elapsed = now - t_start
             if elapsed >= args.duration - 15.0:
                 break
-            frac = min(1.0, elapsed / args.duration)
+            frac = min(1.0, init_frac + (1.0 - init_frac) * (elapsed / args.duration))
 
             new_stage = get_curriculum_stage(frac, args)
             if new_stage != cur_stage:
@@ -1031,6 +1266,7 @@ def main():
 
             # ---- Exact Function-Preserving Net2WiderNet Mid-Run Width Growth ----
             if next_grow_idx < len(grow_stages) and frac >= grow_stages[next_grow_idx][0]:
+                drain_sp_pipeline()
                 tg0 = time.perf_counter()
                 target_arch = grow_stages[next_grow_idx][1]
                 next_grow_idx += 1
@@ -1038,6 +1274,7 @@ def main():
                 new_model = build_model(
                     target_arch, in_c=args.in_c, use_tac_aux=args.tac_aux, use_opp_aux=args.opp_aux,
                     use_err_head=args.err_head, use_st_val=args.st_val_aux,
+                    use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -1046,6 +1283,7 @@ def main():
                 widen_hybrid_model(ema_model, new_ema, init_std=0.0)
 
                 torch.cuda.synchronize()
+                sp_graphs = [None, None]
                 del model, ema_model, infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt
                 torch._dynamo.reset()
                 torch.cuda.empty_cache()
@@ -1057,10 +1295,7 @@ def main():
                 infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt = build_runtime(
                     model, ema_model, lr_mult=grow_lr_mult
                 )
-                with torch.cuda.stream(sp_stream), torch.no_grad():
-                    for _ in range(5):
-                        _ = infer_compiled(d_boards[0], d_legal_idx[0], d_legal_cnt[0])
-                    sp_stream.synchronize()
+                capture_sp_graphs()
                 for e in engs:
                     lib.sp_clear_cache(e)
                 n_new_p = sum(p.numel() for p in model.parameters())
@@ -1070,57 +1305,40 @@ def main():
                     flush=True,
                 )
 
-            # ---- A. 2-Bank Ping-Pong Async Self-Play Burst (16 half-waves = ~12k evals) ----
+            # ---- A. Persistent 2-Bank Ping-Pong Async Self-Play Burst (16 half-waves, no unnecessary drain/re-prime) ----
             t0 = time.perf_counter()
-            # Prime bank 0
-            ts0 = t0
-            B_prev = lib.sp_step_select(
-                engs[0], h_boards[0].data_ptr(), h_legal_idx[0].data_ptr(),
-                h_legal_cnt[0].data_ptr(), h_game_ids[0].data_ptr(),
-            )
-            t_sel_acc += time.perf_counter() - ts0
-            if B_prev > 0:
-                launch_sp_gpu(0, B_prev)
-            prev_slot = 0
-
-            for w_idx in range(1, 16):
-                cur_slot = w_idx & 1
-                # CPU selects leaves for cur_slot WHILE GPU evaluates prev_slot!
+            for _ in range(16):
+                cur_slot = next_slot
+                next_slot ^= 1
+                # CPU selects leaves for cur_slot WHILE GPU evaluates inflight_slot!
                 ts0 = time.perf_counter()
                 B_cur = lib.sp_step_select(
                     engs[cur_slot], h_boards[cur_slot].data_ptr(), h_legal_idx[cur_slot].data_ptr(),
                     h_legal_cnt[cur_slot].data_ptr(), h_game_ids[cur_slot].data_ptr(),
                 )
                 t_sel_acc += time.perf_counter() - ts0
+                prev_slot = inflight_slot
+                prev_B = inflight_B
                 # Wait for prev_slot GPU eval, then immediately launch cur_slot on GPU!
-                if B_prev > 0:
+                if prev_slot >= 0 and prev_B > 0:
                     tw0 = time.perf_counter()
                     sp_events[prev_slot].synchronize()
                     t_gpuw_acc += time.perf_counter() - tw0
                 if B_cur > 0:
                     launch_sp_gpu(cur_slot, B_cur)
+                    inflight_slot = cur_slot
+                    inflight_B = B_cur
+                else:
+                    inflight_slot = -1
+                    inflight_B = 0
                 # CPU backprops prev_slot WHILE GPU evaluates cur_slot!
-                if B_prev > 0:
+                if prev_slot >= 0 and prev_B > 0:
                     tb0 = time.perf_counter()
                     lib.sp_step_backprop(
-                        engs[prev_slot], B_prev, h_game_ids[prev_slot].data_ptr(),
+                        engs[prev_slot], prev_B, h_game_ids[prev_slot].data_ptr(),
                         h_legal_probs[prev_slot].data_ptr(), h_wdl[prev_slot].data_ptr(),
                     )
                     t_bp_acc += time.perf_counter() - tb0
-                prev_slot = cur_slot
-                B_prev = B_cur
-
-            # Drain final in-flight bank
-            if B_prev > 0:
-                tw0 = time.perf_counter()
-                sp_events[prev_slot].synchronize()
-                t_gpuw_acc += time.perf_counter() - tw0
-                tb0 = time.perf_counter()
-                lib.sp_step_backprop(
-                    engs[prev_slot], B_prev, h_game_ids[prev_slot].data_ptr(),
-                    h_legal_probs[prev_slot].data_ptr(), h_wdl[prev_slot].data_ptr(),
-                )
-                t_bp_acc += time.perf_counter() - tb0
             t_sp_acc += time.perf_counter() - t0
 
             # Drain completed samples from BOTH banks into GPU VRAM replay buffer
@@ -1144,13 +1362,12 @@ def main():
                 model.train()
                 cd_start = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
                 for _ in range(n_steps):
-                    if grad_steps < 200:
-                        lr_s = (grad_steps + 1) / 200.0
-                    elif frac < cd_start:
-                        lr_s = 1.0
+                    if frac < cd_start:
+                        base_lr_s = 1.0
                     else:
-                        cd = min(1.0, (frac - cd_start) / (1.0 - cd_start))
-                        lr_s = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * cd))
+                        cd = min(1.0, (frac - cd_start) / max(1e-6, 1.0 - cd_start))
+                        base_lr_s = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * cd))
+                    lr_s = base_lr_s * ((grad_steps + 1) / 200.0) if grad_steps < 200 else base_lr_s
                     if grad_steps - grow_step_start < 250:
                         g_warm = 0.15 + 0.85 * ((grad_steps - grow_step_start + 1) / 250.0)
                         lr_s *= g_warm
@@ -1158,11 +1375,13 @@ def main():
                     cur_lr_s = lr_s
 
                     (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
-                     mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t) = replay.sample_tensors(args.batch_size)
+                     mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t,
+                     fut2_t, has_fut2_t, tac2_raw) = replay.sample_tensors(args.batch_size)
                     x_in = unpacker(b_raw, dtype=torch.bfloat16)
                     if is_nhwc:
                         x_in = x_in.to(memory_format=torch.channels_last)
                     tac_t = unpacker.extract_tactical_targets(b_raw) if (args.tac_aux and not args.no_aux) else None
+                    tac2_t = unpacker.extract_tac2_targets(tac2_raw) if (args.tac2_aux and tac2_raw is not None and not args.no_aux) else None
 
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -1171,6 +1390,7 @@ def main():
                         out, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                         mlh_t, fut_t, cq_idx, cq_val, cq_wt,
                         tac_target=tac_t, has_opp=has_opp, opp_target=opp_t,
+                        fut2_target=fut2_t, has_fut2=has_fut2_t, tac2_target=tac2_t,
                         use_aux=(not args.no_aux),
                         surprise_alpha=args.surprise_weight,
                         wdl_weight=args.wdl_weight,
@@ -1183,16 +1403,28 @@ def main():
                     opt.step()
 
                     grad_steps += 1
-                    if not swa_reset_done and frac >= 0.78:
+                    if not swa_reset_done and frac >= cd_start:
                         sync_weights(ema_model, model)
                         swa_reset_done = True
-                    ema_updater.update(args.ema_decay)
+                        swa_cd_steps = 0
+                        print(f"[SWA] Reset EMA to live model at cd_start={cd_start:.2f} (t={elapsed:.1f}s, step={grad_steps})", flush=True)
+                    if frac >= cd_start and args.ema_decay_cd > 0.0:
+                        swa_cd_steps += 1
+                        if args.no_swa_reset:
+                            eff_ema_decay = args.ema_decay_cd
+                        else:
+                            eff_ema_decay = min(args.ema_decay_cd, swa_cd_steps / (swa_cd_steps + 1.0))
+                    else:
+                        eff_ema_decay = args.ema_decay
+                    ema_updater.update(eff_ema_decay)
 
                     loss_acc_gpu += lvec
                     loss_cnt += 1
 
                 sync_every = max(8, 16384 // args.batch_size)
                 if grad_steps - last_sync_step >= sync_every:
+                    # Drain in-flight self-play bank cleanly BEFORE overwriting infer_model weights & clearing cache!
+                    drain_sp_pipeline()
                     tsy0 = time.perf_counter()
                     if args.fp8_infer:
                         sync_weights_fp8(infer_model, model)
@@ -1317,6 +1549,7 @@ def main():
                 last_save_t = now
 
         # Final export strictly within budget!
+        drain_sp_pipeline()
         calibrate_bn(ema_model, replay, unpacker, is_nhwc, batches=32, batch_size=1024)
         st = get_combined_stats()
         torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps, "args": vars(args)},
@@ -1335,6 +1568,7 @@ def main():
             flush=True,
         )
     finally:
+        drain_sp_pipeline()
         for e in engs:
             lib.sp_destroy(e)
 

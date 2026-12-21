@@ -52,8 +52,15 @@ def parse_comment(comment: str):
 
 
 def cp_to_q(cp: float) -> float:
-    """Smooth cp -> [-1, 1] expected score (matches Lc0 ~111.7*tan(1.562*q) / sigmoid scale)."""
-    return math.tanh(cp / 290.0)
+    """Exact inverse of Model's cpp/uci_mcts.cpp cp = 111.714640912 * tan(1.5620688421 * q)."""
+    q = math.atan(cp / 111.714640912) / 1.5620688421
+    return max(-1.0, min(1.0, q))
+
+
+def sf_cp_to_q(cp: float) -> float:
+    """Stockfish cp -> expected score Q in [-1, 1] via standard logistic 2/(1 + exp(-cp/180)) - 1."""
+    x = max(-5000.0, min(5000.0, cp)) / 180.0
+    return 2.0 / (1.0 + math.exp(-x)) - 1.0
 
 
 def phase_of(board: chess.Board) -> str:
@@ -181,7 +188,7 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
                             sf_time_by_mv[sb].append(mt)
                         if dep is not None:
                             sf_depth_by_mv[sb].append(dep)
-                        q_sf_stm = cp_to_q(cp) if cp is not None else None
+                        q_sf_stm = sf_cp_to_q(cp) if cp is not None else None
                         q_sf_mod = (-q_sf_stm) if q_sf_stm is not None else None
 
                         if q_sf_stm is not None and len(sf_positions) < 6000:
@@ -191,8 +198,9 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
                         # Measure delta caused by the immediately preceding Model move!
                         if prev_mod_move_info is not None and q_sf_mod is not None and prev_mod_move_info["q_sf_before"] is not None:
                             dq = prev_mod_move_info["q_sf_before"] - q_sf_mod  # positive = Model got worse!
-                            # Only count moves where position wasn't already completely decided
-                            if abs(prev_mod_move_info["q_sf_before"]) < 0.85:
+                            # Exclude only already-lost positions (q_sf_before <= -0.85);
+                            # keep thrown-away winning positions (q_sf_before >= +0.85).
+                            if prev_mod_move_info["q_sf_before"] > -0.85:
                                 if dq >= 0.25:
                                     blunder_by_phase[prev_mod_move_info["phase"]] += 1
                                     rec = dict(prev_mod_move_info)
@@ -259,11 +267,12 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
         blunder_records.sort(key=lambda r: r["dq"], reverse=True)
         print(f"\nTop 10 largest Model blunders (out of {len(blunder_records)} total with dQ>=0.25):")
         for r in blunder_records[:10]:
+            q_mod_s = f"{r['q_mod']:+.2f}" if r["q_mod"] is not None else "  N/A"
             print(
                 f"  G{r['game_idx']:02d} mv{r['mod_ply']:02d} ({r['phase']:4s}, {r['piece_cnt']:2d}pc) "
                 f"played={r['played_mv'].uci():5s} t={1000*(r['mt'] or 0):4.0f}ms d={r['dep'] or 0:2d} | "
                 f"Q_sf: {r['q_sf_before']:+.2f}->{r['q_sf_after']:+.2f} (dQ={r['dq']:.2f}) | "
-                f"Q_mod={r['q_mod']:+.2f} | res={r['mod_res']:+d}"
+                f"Q_mod={q_mod_s} | res={r['mod_res']:+d}"
             )
 
     if not ckpt_path:
@@ -272,7 +281,31 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
     print("\n3) PHASE-STRATIFIED RAW NEURAL NET DIAGNOSTICS (on Stockfish moves)")
     core, unpacker, in_c, is_nhwc = load_model_from_ckpt(ckpt_path, use_ema=True)
     lib = load_uci_lib()
-    cfg = UciConfig(1.745, 1.745, 38739.0, 3.894, 0.33, 0.15, 0.0, 0.0, 0.7, 0.0, 1, 1, 0, 1, 0)
+    cfg = UciConfig(
+        cpuct=1.745,
+        cpuct_root=1.745,
+        cpuct_base=38739.0,
+        cpuct_factor=3.894,
+        fpu_red=0.33,
+        fpu_red_root=0.15,
+        soft_beta=0.0,
+        ro_q_weight=0.0,
+        ro_lcb_k=0.7,
+        spf=0.0,
+        minibatch=1,
+        max_coll=1,
+        use_cache=0,
+        compute_tac=1,
+        use_dag=0,
+        use_unc_weight=0,
+        unc_mid=0.215,
+        unc_slope=25.0,
+        unc_base=0.54,
+        unc_scale=0.65,
+        unc_cap=1.22,
+        depth_alpha=0.0,
+        cert_beta=0.0,
+    )
     eng = lib.uci_create(ctypes.byref(cfg))
     h_b = torch.empty((1, PACKED_BYTES), dtype=torch.uint8)
     h_li = torch.empty((1, UCI_MAX_LEGAL), dtype=torch.uint16)
@@ -438,11 +471,17 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--pgns", nargs="+", required=True)
-    ap.add_argument("--model-tag", default="Model_")
-    ap.add_argument("--ckpt", default=None)
-    ap.add_argument("--sf-bin", default=str(Path(__file__).resolve().parent.parent / "third_party/historic_sf/stockfish_sf_12"))
+    ap = argparse.ArgumentParser(
+        description="Offline PGN blunder autopsy, time-management audit, and phase-stratified NN diagnostics"
+    )
+    ap.add_argument("--pgns", nargs="+", required=True, help="One or more fastchess PGN files to analyze")
+    ap.add_argument("--model-tag", default="Model_", help="Substring identifying Model engine name in PGN headers")
+    ap.add_argument("--ckpt", default=None, help="Optional .pt checkpoint for raw NN phase/blunder diagnostics")
+    ap.add_argument(
+        "--sf-bin",
+        default=str(Path(__file__).resolve().parent.parent / "third_party/historic_sf/stockfish_sf_12"),
+        help="Path to Stockfish binary for blunder root-cause best-move analysis",
+    )
     args = ap.parse_args()
     analyze_pgns(args.pgns, model_tag=args.model_tag, ckpt_path=args.ckpt, sf_bin=args.sf_bin)
 

@@ -396,3 +396,58 @@
   - vs full-strength 1-core **`Stockfish 13 NNUE`** (40g): **`4W-17L-19D` (`33.75%`, `-117 Elo`, `Ptnml [0,13,7,0,0]`, zero 0-2 sweeps across 20 opening pairs!)** (first 20g: `4-9-7` = `37.5%`).
 - **120-Game PGN Blunder Autopsy (`scripts/analyze_games.py`):** Opening mistake rate `4.9%`, middlegame mistake `4.8%` / blunder `1.46%` (`Q_MSE_sf=0.1137`), endgame blunder `0.26%` (**`0/42` losses started in the endgame**!), low-time (`<120ms`) first loss-blunder only `4/42` (`9.5%`) thanks to `--tm-open-curve`.
 
+---
+
+## Phase 8 — Wave 0 UCI Fixes, Wave 1 Self-Play CUDAGraph, Wave 2.1/2.2 Arch & Aux (`Attempt 20`, `run_2h_5`, `Attempt 21`)
+
+### 8.1 Wave 0 — Calibrated Autopsy, `W0.2a` UCI Correctness Fixes, & `--cpuct-factor 2.0` (`+52.5 Elo` vs 32-Thread SF8!)
+- **Calibrated `scripts/analyze_games.py` (`atan/tan` exact inverse) on `run_2h_4` (120g vs SF11/12/13, `46.2%`):** Confirmed optimistic eval bias (`+0.117..+0.145`) is real, middlegame blunder rate `1.12%` (`14` 1st loss-blunders), and **raw value blindness (`Q_raw - Q_sf > 0.30`) was `80%` (32/40)** after blunders.
+- **Wave 0.2a (`cpp/uci_mcts.cpp` + `uci_engine.py`):** Fixed reused-root Mate-in-1 / Mate-in-2 guard, `rule50` DAG transposition key bug, bounded `compact_tree()` to `6.3ms` (eliminating 220–307ms 20M-edge stalls that initially caused 12/52 forfeits), and subtracted `_pos_ms` from move time budget -> **0 forfeits across 800+ subsequent games**. Added pentanomial SPRT (`--sprt`) to `eval_arena.py`.
+- **Isolated `4+0.04` SPRT Screening on `run_2h_4/final.pt` (`60g` each, `0` forfeits):**
+  - **T1 (`W0.2a` fixed vs `990af0f` base):** **`17W-13L-30D` (`53.3%`, `+23.2 ± 42.0 Elo`, LOS `86.2%`, `Ptnml [0,5,16,9,0]`)** -> **KEEP**.
+  - **U1 (`--cpuct-factor 2.0` vs `3.894`):** **`15W-12L-33D` (`52.5%`, `+17.4 ± 49.5 Elo`, LOS `75.6%`, `Ptnml [1,5,14,10,0]`)** -> **KEEP** (now default in `uci_engine.py`).
+  - **Rejected UCI tests:** T2 `--sync-first-batch` (`-23.2 Elo`, `16-20-24`), T4 `--ro-q-weight 5.0` (neutral `+5.8 Elo`), T5 `--pst-root 1.65 --pst 1.30` (`-29.0 Elo`, LOS `5.8%`), T6 stack `W0.2a + --vl-q 0.5` (`-11.6 Elo`, shallower depth `15.08` vs `15.15`, despite T3's noisy `+23.2`), `--fp16` on BF16-trained ckpt (`6-14-40`, **`-46.6 ± 40.0 Elo`**, LOS `1.01%`), U2 `--tm-phase-v2` vs `--tm-open-curve` (`10-16-34`, **`-34.9 Elo`**, LOS `7.2%`).
+- **`8+0.08` Confirmation vs 32-Thread Stockfish 8 (`66–70M` NPS, matching AlphaZero's SF8 search speed, `40g`, book offset 0):**
+  - `run_2h_4` (`W0.2a + --cpuct-factor 2.0`) vs **`SF8_32t`**: **`14W-14L-12D` (`50.00%`, `0.0 ± 64.4 Elo`, `Ptnml [1,3,12,3,1]`, `0` forfeits)** — a **`+52.5 Elo` jump** over the pre-W0.2a `10-16-14` (`42.50%`) baseline, **tying 32-thread Stockfish 8 with zero retraining!**
+  - Apples-to-apples `run_2h_4` (`W0.2a + --cpuct-factor 2.0`) vs 1-core `SF12_1t` (`40g`): `6W-14L-20D` (`40.00%`, `-70.4 Elo`, `0` forfeits).
+
+### 8.2 Wave 1 — Self-Play Raw Dual-Slot `CUDAGraph` + Bugfixes & Continuation Probes
+- **W1.1 (`train.py`, `cpp/mcts_selfplay.cpp`, `net2wider.py` — Default ON):** Replaced `torch.compile(max-autotune)` in self-play with UCI v9's dual-slot raw `torch.cuda.CUDAGraph()` (`mode="max-autotune-no-cudagraphs"`, cleanly recapturing after `Net2WiderNet`), C++ short-batch tail padding, persistent 2-bank ping-pong pipeline (eliminating 16-half-wave drain/re-prime stalls), skipping unused `st_wdl` H2D copies, actual `r0/r1` repetition planes during self-play inference, skipping EB shrinkage on proven terminal children, fixing `detect_mate_in_1` `term_state`/`mate_ply` in `step_backprop`, fixing non-power-of-2 Gumbel halving (`12->6->3->2->1`), Kaiming + matched `running_var` + `gamma=0.05` BN fix in `net2wider.py`, and syncing SWA reset to `--cd-start`. Added `--resume-ckpt` / `--resume-start-frac` for clean 8m continuation probes.
+  - **90s CUDAGraph Benchmark (`runs/w1_bench_cg` vs `w1_bench_nocg`):** **`247.7k` vs `231.2k evals/s` (`+7.2%` overall, `+17.5%` steps)**, slashing `sp_ovh` from **`9.6% -> 3.0%`** (and `11.16% -> 3.56%` in full runs, hitting `264.9k/s` avg / `280.7k/s` peak on `C=160`!).
+- **480s Continuation Probes (forked from `run_2h_4/ckpt_60m.pt`, `--resume-start-frac 0.50`, `40g @ 10,000n` H2H):**
+  - **`w1_debiased` (W1.2 bundle: `--deblunder-visit-gate --soft-min-n 2 --soft-beta 2.0 --q-blend-swing-thresh 0.35`):** Fixed raw Bias (`-0.026 -> +0.005`) and mid `NLL*`, but lost `12-15-13` (`-26.1 Elo`, LOS `23.0%`) -> **REJECT bundle** (keep opt-in).
+  - **`w1_sched_pol` (W1.3/1.4 bundle: `v13_2h` dropping `p_end/p_mid -> 0`, `--ema-decay-cd 0.999`, `--gumbel-c-visit 25`, `--gumbel-backweight`, `--replay-recency-pow 1.3`, `--val-wd 0.003`):** Helped opening `NLL*` (`2.117`) but wrecked endgame (`Q_MSE .0733 -> .0816`) and cut game volume 25%, losing `8-16-16` (**`-70.4 Elo`**, LOS `0.11%`) -> **STRONG REJECT bundle** (keep opt-in).
+
+### 8.3 Wave 2.1 — Attention-Pooled Focal Value Head (`_v2` / `_val`), `F.rms_norm`, & `Attempt 20` (1 Hour)
+- **`model.py` + `net2wider.py`:** Switched `RMSNorm` to fused Blackwell `F.rms_norm` (with `weight.to(x.dtype)` cast), added `attn_val_head` (`K=4` query attention pool + global `[mean, rms]` + compact spatial `Linear(C,12)->Linear(768,64)`, cutting value head `399k -> 127k` params), optional `pol_adapter`, and arch aliases `hybrid_6c2a_{128,160,192}_{v2,val}` with exact `Net2WiderNet` widening (`pol_diff=1.76e-3`, `wdl_diff=5.84e-5`).
+- **10m From-Scratch Probe (`w2_v2_10m` vs `w2_base_10m`, `128_v2->160_v2`):** Slashed `WDL_NLL` (`0.993 -> 0.939`), mid `Q_MSE` (`0.384 -> 0.342`), Jitter (`-15%`), zeroed Bias (`-0.0005`), and won **`19-12-9` (`+61.4 Elo`, LOS `91.3%`) at `10,000n`**, despite `-13%` steps from `pol_adapter` + cold Triton cache.
+- **`Attempt 20` (`runs/attempt_20/final.pt`, 1 Hour, `128_v2 -> 160_v2`):**
+  - Totals: `3,585.56s`, `318,254` games, `875.44M` evals (`244.2k/s`), `31,918` steps, **0 spikes**, `sp_ovh=3.70%`. Real UCI NPS `+6.5%` faster than A19 (`135.5k` vs `127.2k`).
+  - Diagnostics: Beat A19 on `Top1=40.3%`, `Top5=83.9%`, `NLL*=1.872`, `Q_MSE=0.2305` (all 3 phases), `ECE=0.069`, `Bias=+0.0029`.
+  - Matches: H2H vs A19 `+17.4 Elo` @`2k` (`20-17-23`), `-34.9 Elo` @`10k` (`7-11-22`, hurt by `pol_adapter` over-sharpening `LogStd=5.32` & `-14%` `C=160` throughput); `8+0.08` vs 1-core `SF11_1t` **`19W-12L-9D` (`58.75%`, `+61.4 Elo`, LOS `93.9%`)**; vs `SF12_1t` `4W-24L-12D` (`25.00%`). Autopsy: mid blunders dropped to `0.70%`, value blindness `80% -> 66%`.
+
+### 8.4 Wave 2.2 — Pure-Rules `--fut2-aux --tac2-aux` (`+107.5 Elo` Probe!), `run_2h_5` (2h), & `Attempt 21` (New 1h Champion!)
+- **Wave 2.2 (`cpp/mcts_selfplay.cpp`, `model.py`, `net2wider.py`, `train.py`):** Added two strictly rules-only train-only aux heads (**0.0% UCI inference cost**):
+  - `--fut2-aux`: predicts +2-ply board occupancy (13-class CE, masked by `t+2 < T`, weight `0.15`).
+  - `--tac2-aux`: predicts 6 pure-rules tactical bitboards (`stm_atk_ge1`, `stm_atk_ge2`, `opp_atk_ge1`, `opp_atk_ge2`, `stm_hanging`, `opp_hanging`, BCE with `0.005` smoothing, weight `0.15`).
+- **Isolated 10m From-Scratch Probes (`40g @ 10,000n` H2H vs `w2_base_10m`):**
+  - **`w2_val_10m` (`128_val -> 160_val`, no `pol_adapter`):** Restored throughput (`4,474` steps, `-2.6%`), slashed `WDL_NLL` `0.993 -> 0.899`, `Q_MSE` `0.3303 -> 0.2975`, `Jitter` `-17%`, and won **`15W-10L-15D` (`56.25%`, `+43.7 Elo`, LOS `87.0%`, 8-4 pairs)**!
+  - **`w2_aux2_10m` (lean `128 -> 160` + `--fut2-aux --tac2-aux`):** Ran `+3.5%` faster (`4,754` steps, `237.1k/s`), improved both policy (`NLL* 2.207 -> 2.171`, `Top3 59.1 -> 60.5%`) and value (`WDL_NLL 0.993 -> 0.934`, `Q_MSE 0.3303 -> 0.3103`), and **crushed `w2_base_10m` `20W-8L-12D` (`65.00%`, `+107.5 Elo`, LOS `98.5%`, 13-4 pairs!)**!
+- **`run_2h_5` (`runs/run_2h_5/final.pt`, 2 Hours, `128_val -> 160_val` + `--fut2-aux --tac2-aux`):**
+  - Totals: `7,185.66s`, `429,909` games, `1,826.62M` evals (`254.2k/s`, `266k/s` late), `47,108` steps, **0 spikes**, `sp_ovh=3.82%`, `ECE=0.065` (all-time best calibration!).
+  - **H2H vs `run_2h_4`:** Won at BOTH node budgets — `21-19-20` (`+11.6 Elo`) @`2k`, `9-7-24` (`+17.4 Elo`, LOS `76.3%`) @`10k` -> pooled **`30W-26L-44D` (`52.0%`, 15-10 pairs)**!
+  - **`8+0.08` TC Ladder (`W0.2a + --cpuct-factor 2.0`, `40g` each, `0` forfeits):**
+    - vs 32-thread `SF8_32t`: `9W-10L-21D` (`48.75%`, `-8.7 Elo`)
+    - vs 1-core `SF11_1t`: `13W-8L-19D` (`56.25%`, `+43.7 Elo`, LOS `91.1%`)
+    - vs 1-core `SF12_1t`: `8W-16L-16D` (`40.00%`, `-70.4 Elo`, tied apples-to-apples with `run_2h_4`'s `6-14-20 = 40.00%`)
+    - vs 1-core `SF13_1t`: **`6W-18L-16D` (`35.00%`, `-107.5 Elo`)** (new 2h best vs SF13!).
+  - 120g Autopsy: Mid blunders dropped `1.12% -> 0.92%`, value blindness `80% -> 68%`, mid `SF_T1` `40.7% -> 41.9%`, endgame `SF_T1` `41.1% -> 46.0%`. Note: `160_val`'s `-14.4%` `B=1024` cost absorbed W1.1's speed gain and capped 2h `WDL_NLL` at `0.705` vs `run_2h_4`'s `0.679`.
+- **`Attempt 21` (`runs/attempt_21/final.pt`, 1 Hour — NEW ALL-TIME 1-HOUR CHAMPION!):**
+  - **Recipe:** Lean fast `hybrid_6c2a_128 -> hybrid_6c2a_160` (`3.98M`, `grow_frac=0.34`) + **W1.1 Raw CUDAGraph + bugfixes** + **Wave 2.2 `--fut2-aux --tac2-aux`** (`v7`, `--wd-muon 0.004`, `--cd-start 0.72`).
+  - **Totals:** `3,585.53s` (warmup `6.3s`), **`342,601` games**, `25.84M` moves, **`909.04M` evals (`253.5k/s`)**, **`33,553` steps**, **0 spikes** (`gn=0.61`, `0%` clip), `sp_ovh=3.79%`. Real UCI NPS `+16.9%` faster than A19 (`155.8k` vs `133.2k`).
+  - **Diagnostics:** **`Q_MSE=0.2268`** (all-time 1h record, beating even 2h `run_2h_5` `0.2318`!), **middlegame `Q_MSE=0.2568`** (tied with 2h `run_2h_4` `0.2566`!), `Top3=70.2%`, `P<1%=9.1%`, `WDL_NLL=0.712`.
+  - **Uncontended `8+0.08` TC (`W0.2a + --cpuct-factor 2.0`, `40g` each, `0` forfeits):**
+    - vs 1-core **`Stockfish 11`**: **`18W-10L-12D` (`60.00%`, `+70.4 ± 82.6 Elo`, LOS `96.0%`, `Ptnml [1,2,8,6,3]`, 9-3 pairs!)** — **NEW 1-HOUR RECORD!**
+    - vs 1-core **`Stockfish 12 NNUE`**: **`4W-19L-17D` (`31.25%`, `-137.0 ± 55.8 Elo`)** — **NEW 1-HOUR RECORD (+54 Elo over A20, +38 Elo over A19)!**
+  - 80g Autopsy: Middlegame raw NN `Q_MSE_sf=0.0953` (beats BOTH 2h runs!), low-time (`<120ms`) blunders down to `35%` (`5/29` 1st loss-blunders).
+

@@ -58,11 +58,15 @@ class UciConfig(ctypes.Structure):
         ("unc_cap", ctypes.c_float),
         ("depth_alpha", ctypes.c_float),
         ("cert_beta", ctypes.c_float),
+        ("vl_q", ctypes.c_float),
+        ("pst_root", ctypes.c_float),
+        ("pst", ctypes.c_float),
     ]
 
 
-def load_uci_lib() -> ctypes.CDLL:
-    lib = ctypes.CDLL(str(Path(__file__).parent / "cpp" / "libucimcts.so"))
+def load_uci_lib(lib_path: str | None = None) -> ctypes.CDLL:
+    path = Path(lib_path) if lib_path else (Path(__file__).parent / "cpp" / "libucimcts.so")
+    lib = ctypes.CDLL(str(path))
     lib.uci_create.argtypes = [ctypes.POINTER(UciConfig)]
     lib.uci_create.restype = ctypes.c_void_p
     lib.uci_destroy.argtypes = [ctypes.c_void_p]
@@ -73,6 +77,8 @@ def load_uci_lib() -> ctypes.CDLL:
     lib.uci_gather_batch.restype = ctypes.c_int
     lib.uci_scatter_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     lib.uci_get_summary.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    if hasattr(lib, "uci_get_root_meta"):
+        lib.uci_get_root_meta.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)]
     lib.uci_get_best.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
     lib.uci_get_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.uci_get_stats_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -112,7 +118,8 @@ def fuse_conv_bn_inplace(mod: nn.Module) -> None:
 
 class FusedUciInfer(nn.Module):
     def __init__(self, unpacker: BitboardUnpacker, core: nn.Module, is_nhwc: bool,
-                 inv_pst: float, inv_vst: float = 1.0, infer_dtype=torch.float16):
+                 inv_pst: float, inv_vst: float = 1.0, infer_dtype=torch.float16,
+                 need_err: bool = False):
         super().__init__()
         self.unp = unpacker
         self.core = core
@@ -120,39 +127,44 @@ class FusedUciInfer(nn.Module):
         self.inv_pst = inv_pst
         self.inv_vst = inv_vst
         self.infer_dtype = infer_dtype
-        self.has_full = hasattr(core, "forward_infer_full")
+        self.need_err = need_err and hasattr(core, "forward_infer_full")
         self.register_buffer("arange_leg", torch.arange(UCI_MAX_LEGAL, dtype=torch.int64).unsqueeze(0))
 
     def forward(self, b_u8, leg_u16, leg_cnt_u16):
         x = self.unp(b_u8, dtype=self.infer_dtype)
         if self.nhwc:
             x = x.to(memory_format=torch.channels_last)
-        if self.has_full:
+        if self.need_err:
             pol, wdl_l, mlh, err = self.core.forward_infer_full(x)
             err_sig = err.float().clamp_min(1e-4).sqrt().squeeze(-1)
         else:
             pol, wdl_l, mlh = self.core.forward_infer(x)
-            err_sig = torch.full((b_u8.shape[0],), 0.215, device=b_u8.device, dtype=torch.float32)
         li = leg_u16.to(torch.int64)
         lc = leg_cnt_u16.to(torch.int64).unsqueeze(1)
         leg_logits = pol.float().gather(1, li) * self.inv_pst
         leg_logits = leg_logits.masked_fill(self.arange_leg >= lc, -1e9)
         leg_probs = F.softmax(leg_logits, dim=-1)
         wdl_probs = F.softmax(wdl_l.float() * self.inv_vst, dim=-1)
-        return leg_probs, wdl_probs, mlh.float().squeeze(-1), err_sig
+        if self.need_err:
+            return leg_probs, wdl_probs, mlh.float().squeeze(-1), err_sig
+        return leg_probs, wdl_probs, mlh.float().squeeze(-1)
 
 
 class NativeUciRunner:
     def __init__(self, ckpt_path: str, use_ema: bool = True, minibatch: int = 128,
-                 pst: float = 1.25, vst: float = 0.75, cpuct: float = 2.20,
-                 cpuct_root: float = 2.20, fpu_red: float = 0.20, fpu_red_root: float = 0.10,
+                 pst: float = 1.45, vst: float = 0.90, cpuct: float = 2.20,
+                 cpuct_root: float = 2.20, cpuct_base: float = 38739.0, cpuct_factor: float = 2.0,
+                 fpu_red: float = 0.20, fpu_red_root: float = 0.10,
                  soft_beta: float = 0.0, ro_q_weight: float = 0.0, ro_lcb_k: float = 0.7,
                  max_coll: int = 0, use_cache: bool = True, use_dag: bool = True,
                  compile_graph: bool = True, async_pipe: bool = True,
                  use_unc_weight: bool = False, depth_alpha: float = 0.35, cert_beta: float = 0.0,
                  fp16: bool = False, fp8: bool = False, spf: float = 1.50, sp_min_frac: float = 0.38,
                  tm_div: float = 15.5, tm_overhead: float = 45.0, sp_min_nodes: int = 14000,
-                 dag_mode: int = 1, telemetry: bool = False, tm_open_curve: bool = False):
+                 dag_mode: int = 1, telemetry: bool = False, tm_open_curve: bool = False,
+                 tm_phase_v2: bool = False,
+                 lib_path: str | None = None, vl_q: float = 0.0, pst_root: float = 0.0,
+                 sync_first_batch: bool = False):
         self.ckpt_path = ckpt_path
         self.use_ema = use_ema
         self.mb = minibatch
@@ -160,6 +172,8 @@ class NativeUciRunner:
         self.vst = vst
         self.cpuct = cpuct
         self.cpuct_root = cpuct_root
+        self.cpuct_base = cpuct_base
+        self.cpuct_factor = cpuct_factor
         self.fpu_red = fpu_red
         self.fpu_red_root = fpu_red_root
         self.soft_beta = soft_beta
@@ -183,6 +197,13 @@ class NativeUciRunner:
         self.sp_min_nodes = sp_min_nodes
         self.telemetry = telemetry
         self.tm_open_curve = tm_open_curve
+        self.tm_phase_v2 = tm_phase_v2
+        self.lib_path = lib_path
+        self.vl_q = vl_q
+        self.pst_root = pst_root
+        self.sync_first_batch = sync_first_batch
+        self.need_err = False
+        self._pos_ms = 0.0
         self.move_num = 0
         self._ready = False
         self.eng = None
@@ -214,7 +235,12 @@ class NativeUciRunner:
             use_opp = bool(args.get("opp_aux", False)) or any("opp_q" in k for k in state.keys())
             use_err = bool(args.get("err_head", False)) or any("err_head" in k for k in state.keys())
             use_st = bool(args.get("st_val_aux", False)) or any("st_val_head" in k for k in state.keys())
-            core = build_model(arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp, use_err_head=use_err, use_st_val=use_st).cuda()
+            use_fut2 = bool(args.get("fut2_aux", False)) or any("fut2_head" in k for k in state.keys())
+            use_tac2 = bool(args.get("tac2_aux", False)) or any("tac2_head" in k for k in state.keys())
+            core = build_model(
+                arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp,
+                use_err_head=use_err, use_st_val=use_st, use_fut2_aux=use_fut2, use_tac2_aux=use_tac2,
+            ).cuda()
             core.load_state_dict(state)
         infer_dtype = torch.float16 if (self.fp16 and not self.fp8) else torch.bfloat16
         has_err = bool(getattr(core, "use_err_head", False))
@@ -226,8 +252,12 @@ class NativeUciRunner:
         if self.fp8:
             convert_to_fp8_infer(core, out_dtype=infer_dtype)
 
+        self.need_err = (self.use_unc_weight or self.cert_beta > 0.0) and has_err and hasattr(core, "forward_infer_full")
         unpacker = BitboardUnpacker(in_c=in_c).cuda()
-        fused = FusedUciInfer(unpacker, core, is_nhwc, 1.0 / self.pst, 1.0 / self.vst, infer_dtype=infer_dtype).cuda().eval()
+        fused = FusedUciInfer(
+            unpacker, core, is_nhwc, 1.0 / self.pst, 1.0 / self.vst,
+            infer_dtype=infer_dtype, need_err=self.need_err,
+        ).cuda().eval()
         self.infer = torch.compile(fused, mode="max-autotune-no-cudagraphs") if self.compile_graph else fused
         mb = self.mb
 
@@ -240,7 +270,7 @@ class NativeUciRunner:
         self.h_lp = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.float32, pin_memory=True) for _ in range(2)]
         self.h_wdl = [torch.empty((mb, 3), dtype=torch.float32, pin_memory=True) for _ in range(2)]
         self.h_mlh = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)]
-        self.h_err = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+        self.h_err = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)] if self.need_err else None
 
         self.d_b = [torch.empty((mb, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
         self.d_li = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
@@ -265,17 +295,24 @@ class NativeUciRunner:
                         self.d_b[s].copy_(self.h_b[s], non_blocking=True)
                         self.d_li[s].copy_(self.h_li[s], non_blocking=True)
                         self.d_lc[s].copy_(self.h_lc[s], non_blocking=True)
-                        lp, wdl, mlh, err_sig = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
-                        self.h_lp[s].copy_(lp, non_blocking=True)
-                        self.h_wdl[s].copy_(wdl, non_blocking=True)
-                        self.h_mlh[s].copy_(mlh, non_blocking=True)
-                        self.h_err[s].copy_(err_sig, non_blocking=True)
+                        if self.need_err:
+                            lp, wdl, mlh, err_sig = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
+                            self.h_lp[s].copy_(lp, non_blocking=True)
+                            self.h_wdl[s].copy_(wdl, non_blocking=True)
+                            self.h_mlh[s].copy_(mlh, non_blocking=True)
+                            self.h_err[s].copy_(err_sig, non_blocking=True)
+                        else:
+                            lp, wdl, mlh = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
+                            self.h_lp[s].copy_(lp, non_blocking=True)
+                            self.h_wdl[s].copy_(wdl, non_blocking=True)
+                            self.h_mlh[s].copy_(mlh, non_blocking=True)
                     self.graphs[s] = g
                 self.stream.synchronize()
 
-        self.lib = load_uci_lib()
+        self.lib = load_uci_lib(self.lib_path)
         cfg = UciConfig(
-            cpuct=self.cpuct, cpuct_root=self.cpuct_root, cpuct_base=38739.0, cpuct_factor=3.894,
+            cpuct=self.cpuct, cpuct_root=self.cpuct_root,
+            cpuct_base=self.cpuct_base, cpuct_factor=self.cpuct_factor,
             fpu_red=self.fpu_red, fpu_red_root=self.fpu_red_root,
             soft_beta=self.soft_beta, ro_q_weight=self.ro_q_weight, ro_lcb_k=self.ro_lcb_k,
             spf=1.33, minibatch=mb, max_coll=self.max_coll,
@@ -286,6 +323,9 @@ class NativeUciRunner:
             unc_mid=0.215, unc_slope=25.0, unc_base=0.54, unc_scale=0.65, unc_cap=1.22,
             depth_alpha=self.depth_alpha,
             cert_beta=self.cert_beta,
+            vl_q=self.vl_q,
+            pst_root=self.pst_root,
+            pst=self.pst,
         )
         self.eng = self.lib.uci_create(ctypes.byref(cfg))
         self.stm_white = True
@@ -307,12 +347,21 @@ class NativeUciRunner:
             self.d_b[slot].copy_(self.h_b[slot], non_blocking=True)
             self.d_li[slot].copy_(self.h_li[slot], non_blocking=True)
             self.d_lc[slot].copy_(self.h_lc[slot], non_blocking=True)
-            lp, wdl, mlh, err_sig = self.infer(self.d_b[slot], self.d_li[slot], self.d_lc[slot])
-            self.h_lp[slot][:B].copy_(lp[:B], non_blocking=True)
-            self.h_wdl[slot][:B].copy_(wdl[:B], non_blocking=True)
-            self.h_mlh[slot][:B].copy_(mlh[:B], non_blocking=True)
-            self.h_err[slot][:B].copy_(err_sig[:B], non_blocking=True)
+            if self.need_err:
+                lp, wdl, mlh, err_sig = self.infer(self.d_b[slot], self.d_li[slot], self.d_lc[slot])
+                self.h_lp[slot][:B].copy_(lp[:B], non_blocking=True)
+                self.h_wdl[slot][:B].copy_(wdl[:B], non_blocking=True)
+                self.h_mlh[slot][:B].copy_(mlh[:B], non_blocking=True)
+                self.h_err[slot][:B].copy_(err_sig[:B], non_blocking=True)
+            else:
+                lp, wdl, mlh = self.infer(self.d_b[slot], self.d_li[slot], self.d_lc[slot])
+                self.h_lp[slot][:B].copy_(lp[:B], non_blocking=True)
+                self.h_wdl[slot][:B].copy_(wdl[:B], non_blocking=True)
+                self.h_mlh[slot][:B].copy_(mlh[:B], non_blocking=True)
             self.events[slot].record(self.stream)
+
+    def _err_ptr(self, slot: int) -> int:
+        return self.h_err[slot].data_ptr() if self.h_err is not None else 0
 
     def _finish_slot(self, slot: int, B: int):
         if self.telemetry:
@@ -322,7 +371,7 @@ class NativeUciRunner:
             self.lib.uci_scatter_batch(
                 self.eng, slot, B,
                 self.h_lp[slot].data_ptr(), self.h_wdl[slot].data_ptr(),
-                self.h_mlh[slot].data_ptr(), self.h_err[slot].data_ptr(),
+                self.h_mlh[slot].data_ptr(), self._err_ptr(slot),
             )
             tw2 = time.perf_counter()
             self._t_gpuw += (tw1 - tw0)
@@ -332,7 +381,7 @@ class NativeUciRunner:
         self.lib.uci_scatter_batch(
             self.eng, slot, B,
             self.h_lp[slot].data_ptr(), self.h_wdl[slot].data_ptr(),
-            self.h_mlh[slot].data_ptr(), self.h_err[slot].data_ptr(),
+            self.h_mlh[slot].data_ptr(), self._err_ptr(slot),
         )
 
     def _summary(self):
@@ -342,6 +391,39 @@ class NativeUciRunner:
             float(self.summary_f32[0]), float(self.summary_f32[1]), float(self.summary_f32[2]), float(self.summary_f32[3]),
             int(self.summary_i32[0]), int(self.summary_i32[1]), int(self.summary_i32[2]),
         )
+
+    def _root_meta(self) -> tuple[int, float]:
+        if hasattr(self.lib, "uci_get_root_meta"):
+            pc = ctypes.c_int(32)
+            mlh = ctypes.c_float(-1.0)
+            self.lib.uci_get_root_meta(self.eng, ctypes.byref(pc), ctypes.byref(mlh))
+            return int(pc.value), float(mlh.value)
+        return 32, -1.0
+
+    def _calc_phase_v2_budget(self, usable: float, inc: float, pc: int, raw_mlh: float) -> tuple[float, float]:
+        if raw_mlh >= 0.0:
+            mlh_plies = max(16.0, min(90.0, raw_mlh * 100.0))
+            eff_div = 0.55 * self.tm_div + 0.45 * (mlh_plies * 0.50)
+            eff_div = max(10.0, min(22.0, eff_div))
+        else:
+            eff_div = max(10.0, min(22.0, self.tm_div))
+        base_ms = usable / eff_div + 0.90 * inc
+        if pc >= 28 and self.move_num < 8:
+            phase_mult = 0.55 + 0.45 * (self.move_num / 8.0)
+        elif pc >= 28:
+            phase_mult = 1.00
+        elif pc == 27:
+            phase_mult = 1.06
+        elif pc >= 12:
+            phase_mult = 1.12
+        elif pc == 11:
+            phase_mult = 0.985
+        else:
+            phase_mult = 0.85
+        base_ms = base_ms * phase_mult
+        base_ms = min(base_ms, usable * 0.42)
+        hard_ms = min(usable * 0.50, base_ms * 2.40)
+        return base_ms, hard_ms
 
     def search(self, max_nodes: int = 0, movetime_ms: int = 0, wtime: int = 0, btime: int = 0,
                winc: int = 0, binc: int = 0):
@@ -357,23 +439,38 @@ class NativeUciRunner:
         init_v = init_sum[0]
         init_q1 = init_sum[3]
         init_best = init_sum[7]
+        init_nc = init_sum[8]
+        init_mate = init_sum[9]
 
+        root_pc = 32
+        root_mlh = -1.0
+        if self.tm_phase_v2:
+            root_pc, root_mlh = self._root_meta()
+
+        pos_ms = self._pos_ms
+        self._pos_ms = 0.0
         timed = (max_nodes <= 0)
+        usable = 0.0
+        inc = 0.0
+        mlh_resolved = (root_mlh >= 0.0)
         if movetime_ms > 0:
-            base_ms = float(max(5, movetime_ms - 40))
+            base_ms = float(max(5.0, movetime_ms - 40.0 - pos_ms))
             hard_ms = base_ms
             adaptive = False
         elif timed:
             rem = float(wtime if self.stm_white else btime)
             inc = float(winc if self.stm_white else binc)
             overhead = self.tm_overhead
-            usable = max(10.0, rem - overhead)
-            base_ms = usable / self.tm_div + 0.90 * inc
-            if self.tm_open_curve and self.move_num < 10:
-                open_mult = 0.50 + 0.05 * self.move_num
-                base_ms = base_ms * open_mult
-            base_ms = min(base_ms, usable * 0.42)
-            hard_ms = min(usable * 0.50, base_ms * 2.40)
+            usable = max(5.0, rem - overhead - pos_ms)
+            if self.tm_phase_v2:
+                base_ms, hard_ms = self._calc_phase_v2_budget(usable, inc, root_pc, root_mlh)
+            else:
+                base_ms = usable / self.tm_div + 0.90 * inc
+                if self.tm_open_curve and self.move_num < 10:
+                    open_mult = 0.50 + 0.05 * self.move_num
+                    base_ms = base_ms * open_mult
+                base_ms = min(base_ms, usable * 0.42)
+                hard_ms = min(usable * 0.50, base_ms * 2.40)
             adaptive = True
         else:
             base_ms = 1e9
@@ -387,12 +484,15 @@ class NativeUciRunner:
         sp_tol_ms = max(45.0, self.sp_min_frac * base_ms)
 
         use_async = (self.async_pipe and timed)
+        first_sync_pending = (self.sync_first_batch and use_async and init_nc == 0)
         inflight_slot = -1
         inflight_B = 0
         cur_slot = 0
 
         try:
-            while True:
+            # Instant exit if reused root is already expanded & guarded with forced single move or proven mate
+            instant_done = (init_nc == 1) or (init_mate != 0 and init_v >= 1)
+            while not instant_done:
                 if max_nodes > 0:
                     total_v = self._summary()[0]
                     if max_nodes == 1 and total_v >= 1:
@@ -413,7 +513,19 @@ class NativeUciRunner:
                 if self.telemetry:
                     self._t_gath += (time.perf_counter() - tg0)
 
-                if use_async:
+                if first_sync_pending:
+                    first_sync_pending = False
+                    if B > 0:
+                        self._launch_gpu(cur_slot, B)
+                        self._finish_slot(cur_slot, B)
+                        cur_slot ^= 1
+                    else:
+                        self.lib.uci_scatter_batch(
+                            self.eng, cur_slot, 0,
+                            self.h_lp[cur_slot].data_ptr(), self.h_wdl[cur_slot].data_ptr(),
+                            self.h_mlh[cur_slot].data_ptr(), self._err_ptr(cur_slot),
+                        )
+                elif use_async:
                     if B > 0:
                         self._launch_gpu(cur_slot, B)
                     if inflight_slot >= 0:
@@ -428,7 +540,7 @@ class NativeUciRunner:
                         self.lib.uci_scatter_batch(
                             self.eng, cur_slot, 0,
                             self.h_lp[cur_slot].data_ptr(), self.h_wdl[cur_slot].data_ptr(),
-                            self.h_mlh[cur_slot].data_ptr(), self.h_err[cur_slot].data_ptr(),
+                            self.h_mlh[cur_slot].data_ptr(), self._err_ptr(cur_slot),
                         )
                 else:
                     if B > 0:
@@ -438,13 +550,18 @@ class NativeUciRunner:
                         self.lib.uci_scatter_batch(
                             self.eng, 0, 0,
                             self.h_lp[0].data_ptr(), self.h_wdl[0].data_ptr(),
-                            self.h_mlh[0].data_ptr(), self.h_err[0].data_ptr(),
+                            self.h_mlh[0].data_ptr(), self._err_ptr(0),
                         )
 
                 el_ms = (time.perf_counter() - t0) * 1000.0
                 root_v, n1, n2, q1, q2, d1, mlh, best_m, nc, mate_m = self._summary()
 
-                if nc == 1 or (mate_m != 0 and root_v >= 2):
+                if adaptive and self.tm_phase_v2 and (not mlh_resolved) and nc > 0:
+                    mlh_resolved = True
+                    base_ms, hard_ms = self._calc_phase_v2_budget(usable, inc, root_pc, mlh)
+                    sp_tol_ms = max(45.0, self.sp_min_frac * base_ms)
+
+                if nc == 1 or (mate_m != 0 and root_v >= 1):
                     break
                 if max_nodes > 0:
                     if root_v >= max_nodes:
@@ -461,12 +578,16 @@ class NativeUciRunner:
                 if adaptive and el_ms >= sp_tol_ms and root_v >= 64:
                     ratio = n2 / max(1.0, float(n1))
                     q_gap = max(0.0, q1 - q2)
-                    q_drop = max(0.0, init_q1 - q1) if init_v >= 64 else 0.0
+                    if init_v >= 64:
+                        q_surprise = abs(q1 - init_q1) if self.tm_phase_v2 else max(0.0, init_q1 - q1)
+                    else:
+                        q_surprise = 0.0
                     # SPRT-B difficulty + tactical-surprise extension
                     diff = 0.70 + 1.15 * min(1.0, ratio / 0.55) + 0.45 * math.exp(-q_gap / 0.035) + 0.25 * min(2, flips)
-                    if q_drop > 0.03:
-                        diff += min(0.60, 4.0 * q_drop)
-                    diff *= (1.0 - 0.35 * q1 * q1)
+                    if q_surprise > 0.03:
+                        diff += min(0.60, 4.0 * q_surprise)
+                    q_comp = 0.22 if (self.tm_phase_v2 and root_pc >= 12) else 0.35
+                    diff *= (1.0 - q_comp * q1 * q1)
                     diff = max(0.55, min(2.35, diff))
                     pace_mult = math.exp(0.20 * (self.log_pace - 1.00))
                     target_ms = min(hard_ms, base_ms * diff * pace_mult)
@@ -481,7 +602,7 @@ class NativeUciRunner:
                         sp_budget_ms = max(target_ms, 0.90 * base_ms)
                         rem_ms = max(0.0, sp_budget_ms - el_ms)
                         rem_nodes_est = nps_est * (rem_ms / 1000.0)
-                        q_safe = (q_drop < 0.025) and (q_gap > 0.03)
+                        q_safe = (flips == 0) and (q_surprise < 0.025) and (q_gap > 0.03)
                         if new_v >= self.sp_min_nodes and q_safe and n1 - n2 > rem_nodes_est / self.spf and n1 >= 64:
                             if self.telemetry:
                                 smart_pruned = 1
@@ -492,9 +613,14 @@ class NativeUciRunner:
                 inflight_slot = -1
 
         el_s = max(1e-4, time.perf_counter() - t0)
-        if timed and adaptive and base_ms > 1.0 and (not self.tm_open_curve or self.move_num >= 10):
-            used_ratio = (el_s * 1000.0) / base_ms
-            self.log_pace = max(0.3, min(2.0, self.log_pace - 0.12 * math.log(max(0.2, min(3.0, used_ratio)))))
+        if timed and adaptive and base_ms > 1.0:
+            if self.tm_phase_v2:
+                if not (root_pc >= 28 and self.move_num < 8):
+                    used_ratio = (el_s * 1000.0) / base_ms
+                    self.log_pace = max(0.3, min(2.0, self.log_pace - 0.08 * math.log(max(0.45, min(1.80, used_ratio)))))
+            elif (not self.tm_open_curve or self.move_num >= 10):
+                used_ratio = (el_s * 1000.0) / base_ms
+                self.log_pace = max(0.3, min(2.0, self.log_pace - 0.12 * math.log(max(0.2, min(3.0, used_ratio)))))
         self.move_num += 1
 
         out_uci = ctypes.create_string_buffer(16)
@@ -563,7 +689,9 @@ class NativeUciRunner:
                     start_w = (len(ftoks) < 2 or ftoks[1] == "w")
                 n_mv = len(moves.split()) if moves else 0
                 self.stm_white = start_w if (n_mv % 2 == 0) else (not start_w)
+                tp0 = time.perf_counter()
                 self.lib.uci_set_position(self.eng, fen.encode(), moves.encode())
+                self._pos_ms = (time.perf_counter() - tp0) * 1000.0
             elif cmd == "go":
                 kw = {}
                 i = 1
@@ -591,13 +719,18 @@ class NativeUciRunner:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--lib-path", type=str, default=None, help="Optional path to libucimcts .so for A/B testing")
     ap.add_argument("--latest", action="store_true")
     ap.add_argument("--minibatch", type=int, default=128)
     ap.add_argument("--max-coll", type=int, default=0)
-    ap.add_argument("--pst", type=float, default=1.25)
-    ap.add_argument("--vst", type=float, default=0.75)
+    ap.add_argument("--pst", type=float, default=1.45)
+    ap.add_argument("--vst", type=float, default=0.90)
+    ap.add_argument("--pst-root", type=float, default=0.0, help="Root policy softmax temperature (0=use pst)")
+    ap.add_argument("--vl-q", type=float, default=0.0, help="Q virtual loss penalty (0=Lc0 visit-only VL)")
     ap.add_argument("--cpuct", type=float, default=2.20)
     ap.add_argument("--cpuct-root", type=float, default=2.20)
+    ap.add_argument("--cpuct-base", type=float, default=38739.0)
+    ap.add_argument("--cpuct-factor", type=float, default=2.0)
     ap.add_argument("--fpu-red", type=float, default=0.20)
     ap.add_argument("--fpu-red-root", type=float, default=0.10)
     ap.add_argument("--soft-beta", type=float, default=0.0)
@@ -619,13 +752,16 @@ def main():
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--no-dag", action="store_true")
     ap.add_argument("--no-async", action="store_true")
+    ap.add_argument("--sync-first-batch", action="store_true", help="Synchronously expand unexpanded root before async pipelining")
     ap.add_argument("--telemetry", action="store_true")
     ap.add_argument("--tm-open-curve", action="store_true", help="Enable opening time ramp (now default)")
     ap.add_argument("--no-tm-open-curve", action="store_true", help="Disable default opening time ramp")
+    ap.add_argument("--tm-phase-v2", action="store_true", help="Opt-in phase/MLH-aware TM v2 (default OFF)")
     args = ap.parse_args()
     runner = NativeUciRunner(
         args.ckpt, use_ema=(not args.latest), minibatch=args.minibatch,
         pst=args.pst, vst=args.vst, cpuct=args.cpuct, cpuct_root=args.cpuct_root,
+        cpuct_base=args.cpuct_base, cpuct_factor=args.cpuct_factor,
         fpu_red=args.fpu_red, fpu_red_root=args.fpu_red_root,
         soft_beta=args.soft_beta, ro_q_weight=args.ro_q_weight,
         ro_lcb_k=args.ro_lcb_k, max_coll=args.max_coll,
@@ -635,6 +771,9 @@ def main():
         spf=args.spf, sp_min_frac=args.sp_min_frac,
         tm_div=args.tm_div, tm_overhead=args.tm_overhead, sp_min_nodes=args.sp_min_nodes,
         dag_mode=args.dag_mode, telemetry=args.telemetry, tm_open_curve=(not args.no_tm_open_curve),
+        tm_phase_v2=args.tm_phase_v2,
+        lib_path=args.lib_path, vl_q=args.vl_q, pst_root=args.pst_root,
+        sync_first_batch=args.sync_first_batch,
     )
     runner.run_uci()
 

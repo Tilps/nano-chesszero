@@ -1,5 +1,10 @@
 #!/usr/bin/env bash
-# Reproduce our 2-hour from-scratch tabula rasa RL champion (run_2h_4: 62.50% / +89 Elo vs 1-core SF11, 42.50% vs 1-core SF12 NNUE, 33.75% vs 1-core SF13 NNUE).
+# Reproduce our 2-hour from-scratch tabula rasa RL recipe on lean hybrid_6c2a_128 -> hybrid_6c2a_160
+# with W1.1 Raw Dual-Slot Self-Play CUDAGraph + Wave 2.2 pure-rules --fut2-aux --tac2-aux (0% UCI cost).
+# Verified 2-hour milestones:
+#   - run_2h_4 (+ W0.2a UCI & cpuct_factor=2.0): 50.00% (14-14-12) vs 32-thread SF8 (66-70M NPS),
+#     62.50% (+89 Elo, LOS 99.72%) vs 1-core SF11, 42.50% vs 1-core SF12 NNUE, 33.75% vs 1-core SF13 NNUE.
+#   - run_2h_5 (with --fut2-aux --tac2-aux): 52.0% H2H over run_2h_4 (100g), 35.00% vs 1-core SF13 NNUE.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -23,6 +28,8 @@ exec "$PYTHON" train.py \
   --in-c 34 \
   --tac-aux \
   --opp-aux \
+  --fut2-aux \
+  --tac2-aux \
   --max-autotune \
   --fens curations/positions_v2.fen \
   --schedule v12_2h \
@@ -50,4 +57,4 @@ exec "$PYTHON" train.py \
   --td-lambda 0.97 \
   --surprise-weight 0.0 \
   --save-every 1800 \
-  --seed 2004
+  --seed 2006

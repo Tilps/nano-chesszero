@@ -58,6 +58,12 @@ struct SelfPlayConfig {
   int compute_leaf_tac;     // 1 = compute 16 tactical bitboards on internal leaves (in_c==53), 0 = root only!
   int num_threads;          // OpenMP threads
   uint64_t seed;            // base RNG seed
+  // Wave 1 opt-in ablations (default 0 / unchanged)
+  int deblunder_visit_gate; // 1 = compute ApplyDeblunder best_q only over children with n >= max(3, max_n/4) or best_n_ci
+  int soft_min_n;           // minimum child visits to include in soft_wdl softmax (default 1)
+  float q_blend_swing_thresh; // >0: override q_blend to q_blend_swing_val when |z_wl - soft_wl| > thresh
+  float q_blend_swing_val;  // override q_blend value on large tactical swings (default 0.10)
+  int gumbel_backweight;    // 1 = allocate 15%/20%/25%/40% halving budget across stages instead of uniform
 };
 
 // Exported training sample (compact fixed-size struct for zero-copy numpy view)
@@ -79,7 +85,10 @@ struct alignas(8) TrainSample {
   uint8_t  child_q_count;                 // number of visited children recorded
   uint8_t  has_opp_move;                  // 1 if opponent reply move recorded
   uint16_t opp_move_flat;                 // 0..4095 (fr_pov*64 + to_pov) of opponent's reply on ply t+1
-  uint8_t  pad[4];
+  uint64_t tac2[6];                       // 48 bytes: 6 pure-rules tactical bitboards in STM POV
+  uint8_t  future_board_2[64];            // 64 bytes: occupancy +2 plies ahead in STM POV (0=empty, 1..6=ours, 7..12=theirs)
+  uint8_t  has_fut2;                      // 1 if t + 2 < T, else 0
+  uint8_t  pad[7];
 };
 
 struct alignas(8) SelfPlayStats {
@@ -203,10 +212,65 @@ struct SavedPos {
   float st_wdl[3]{};
   float mlh = 0.5f;
   uint8_t future_board[64]{};
+  uint8_t future_board_2[64]{};
+  uint64_t tac2[6]{};
+  uint8_t has_fut2 = 0;
   uint16_t opp_move_flat = 0;
   uint8_t has_opp_move = 0;
   uint8_t piece_bucket = 1;
 };
+
+// Pure-rules exact >=1 and >=2 piece-attack bitboards (ZERO piece values / SEE / handcrafted eval!)
+static inline void compute_atk_ge12(const Board& b, Color c, uint64_t& ge1, uint64_t& ge2) {
+  const auto& t = T();
+  ge1 = 0ULL;
+  ge2 = 0ULL;
+  auto add_att = [&](uint64_t att) {
+    ge2 |= (ge1 & att);
+    ge1 |= att;
+  };
+  uint64_t p = b.pc[c][PAWN];
+  if (c == WHITE) {
+    add_att((p & ~0x0101010101010101ULL) << 7);
+    add_att((p & ~0x8080808080808080ULL) << 9);
+  } else {
+    add_att((p & ~0x0101010101010101ULL) >> 9);
+    add_att((p & ~0x8080808080808080ULL) >> 7);
+  }
+  uint64_t bb = b.pc[c][KNIGHT];
+  while (bb) { int s = std::countr_zero(bb); bb &= bb - 1; add_att(t.knight_att[s]); }
+  bb = b.pc[c][BISHOP];
+  while (bb) { int s = std::countr_zero(bb); bb &= bb - 1; add_att(t.bishop_att(s, b.all_occ)); }
+  bb = b.pc[c][ROOK];
+  while (bb) { int s = std::countr_zero(bb); bb &= bb - 1; add_att(t.rook_att(s, b.all_occ)); }
+  bb = b.pc[c][QUEEN];
+  while (bb) { int s = std::countr_zero(bb); bb &= bb - 1; add_att(t.queen_att(s, b.all_occ)); }
+  if (b.pc[c][KING]) {
+    int ksq = std::countr_zero(b.pc[c][KING]);
+    add_att(t.king_att[ksq]);
+  }
+}
+
+// 6 pure-rules tactical planes in STM POV:
+// 0: stm_atk_ge1, 1: stm_atk_ge2, 2: opp_atk_ge1, 3: opp_atk_ge2, 4: stm_hanging, 5: opp_hanging
+static inline void compute_tac2_pov(const Board& b, uint64_t out[6]) {
+  const Color us = b.stm;
+  const Color them = static_cast<Color>(us ^ 1);
+  uint64_t us_ge1 = 0, us_ge2 = 0, th_ge1 = 0, th_ge2 = 0;
+  compute_atk_ge12(b, us, us_ge1, us_ge2);
+  compute_atk_ge12(b, them, th_ge1, th_ge2);
+  uint64_t us_nonk = b.occ[us] & ~b.pc[us][KING];
+  uint64_t th_nonk = b.occ[them] & ~b.pc[them][KING];
+  uint64_t stm_hanging = us_nonk & th_ge1 & ~us_ge1;
+  uint64_t opp_hanging = th_nonk & us_ge1 & ~th_ge1;
+  const bool flip = (us == BLACK);
+  out[0] = flip ? flip_vertical(us_ge1)      : us_ge1;
+  out[1] = flip ? flip_vertical(us_ge2)      : us_ge2;
+  out[2] = flip ? flip_vertical(th_ge1)      : th_ge1;
+  out[3] = flip ? flip_vertical(th_ge2)      : th_ge2;
+  out[4] = flip ? flip_vertical(stm_hanging) : stm_hanging;
+  out[5] = flip ? flip_vertical(opp_hanging) : opp_hanging;
+}
 
 struct AltForkPos {
   Board board;
@@ -249,6 +313,7 @@ struct GameSlot {
   int gumbel_cands[MAX_LEGAL]{};
   int gumbel_num_cands = 0;
   int gumbel_phase = 0;
+  int gumbel_total_phases = 1;
   int gumbel_phase_visits = 0;
   int gumbel_cand_cursor = 0;
   bool gumbel_init = false;
@@ -260,6 +325,8 @@ struct GameSlot {
   Board leaf_board;
   Board leaf_prev;
   bool leaf_has_prev = false;
+  uint8_t leaf_r0 = 0;
+  uint8_t leaf_r1 = 0;
   Move leaf_moves[MAX_LEGAL]{};
   int leaf_num_moves = 0;
 
@@ -572,6 +639,35 @@ struct Engine {
     }
   }
 
+  inline int gumbel_phase_delta(int rem_budget, int phase, int total_phases, int m) const {
+    if (m <= 1) return std::max(1, rem_budget);
+    if (cfg.gumbel_backweight == 0) {
+      int rem_phases = std::max(1, (int)std::ceil(std::log2((float)std::max(2, m))));
+      return std::max(1, rem_budget / (rem_phases * m));
+    }
+    static constexpr float W1[1] = {1.0f};
+    static constexpr float W2[2] = {0.35f, 0.65f};
+    static constexpr float W3[3] = {0.20f, 0.30f, 0.50f};
+    static constexpr float W4[4] = {0.15f, 0.20f, 0.25f, 0.40f};
+    int tp = std::max(1, total_phases);
+    int ph = std::clamp(phase, 0, tp - 1);
+    float w_cur = 1.0f;
+    float w_rem = 1.0f;
+    if (tp <= 4) {
+      const float* w = (tp == 1) ? W1 : (tp == 2 ? W2 : (tp == 3 ? W3 : W4));
+      w_cur = w[ph];
+      w_rem = 0.0f;
+      for (int j = ph; j < tp; ++j) w_rem += w[j];
+    } else {
+      w_cur = (float)(ph + 1);
+      w_rem = 0.0f;
+      for (int j = ph; j < tp; ++j) w_rem += (float)(j + 1);
+    }
+    float frac = (w_rem > 0.0f) ? (w_cur / w_rem) : 1.0f;
+    int phase_sims = (int)std::lround((float)rem_budget * frac);
+    return std::max(1, phase_sims / m);
+  }
+
   // Initialize Gumbel Sequential Halving at expanded root
   void init_gumbel_root(GameSlot& g) {
     MNode& root = g.pool[g.root_idx];
@@ -602,7 +698,8 @@ struct Engine {
     g.gumbel_phase = 0;
     g.gumbel_cand_cursor = 0;
     int num_phases = std::max(1, (int)std::ceil(std::log2((float)m)));
-    g.gumbel_phase_visits = std::max(1, g.move_budget / (num_phases * m));
+    g.gumbel_total_phases = num_phases;
+    g.gumbel_phase_visits = gumbel_phase_delta(g.move_budget, 0, num_phases, m);
   }
 
   inline float gumbel_sigma(float q, uint32_t max_n) const {
@@ -641,15 +738,14 @@ struct Engine {
         float q = ch.visits > 0 ? (-ch.wl_sum / ch.visits) : (parent_q - 0.25f);
         sc[i] = {ci, g.gumbel_noise[ci] + g.root_log_prior[ci] + gumbel_sigma(q, max_n)};
       }
-      int new_m = std::max(1, m / 2);
+      int new_m = (m > 2) ? (m + 1) / 2 : 1;
       std::partial_sort(sc, sc + new_m, sc + m,
                         [](const Scored& a, const Scored& b) { return a.s > b.s; });
       for (int i = 0; i < new_m; ++i) g.gumbel_cands[i] = sc[i].ci;
       g.gumbel_num_cands = new_m;
       ++g.gumbel_phase;
       int rem_budget = std::max(1, g.move_budget - g.sims_done);
-      int rem_phases = std::max(1, (int)std::ceil(std::log2((float)std::max(2, new_m))));
-      g.gumbel_phase_visits = target_v + std::max(1, rem_budget / (rem_phases * new_m));
+      g.gumbel_phase_visits = target_v + gumbel_phase_delta(rem_budget, g.gumbel_phase, g.gumbel_total_phases, new_m);
       m = new_m;
     }
 
@@ -838,8 +934,11 @@ struct Engine {
             }
             // Fall through directly into expanded-node descent without GPU eval!
           } else {
+            uint8_t cur_r0 = (g.count_reps(b.hash, tree_hashes, tree_h_len) >= 2) ? 1 : 0;
+            uint8_t cur_r1 = (has_prev && g.count_reps(prev.hash, tree_hashes, std::max(0, tree_h_len - 1)) >= 2) ? 1 : 0;
             // Probe per-bank Zobrist NNCache (read-only during OpenMP -> 100% thread-safe!)
-            if (nm <= 128 && (g.pool_used + nm < NODE_POOL_CAP)) {
+            // Skip cache when repetition planes are active so rep-flagged evals never alias non-rep entries
+            if (cur_r0 == 0 && cur_r1 == 0 && nm <= 128 && (g.pool_used + nm < NODE_POOL_CAP)) {
               const SpCacheEntry& ce = nn_cache[b.hash & SP_CACHE_MASK];
               if (ce.gen == cache_gen && ce.hash == b.hash && ce.num_legal == nm) {
                 uint32_t fc = g.pool_used;
@@ -883,6 +982,8 @@ struct Engine {
             g.leaf_board = b;
             g.leaf_prev = prev;
             g.leaf_has_prev = has_prev;
+            g.leaf_r0 = cur_r0;
+            g.leaf_r1 = cur_r1;
             g.leaf_num_moves = nm;
             g.waiting_nn = true;
             return true;
@@ -956,11 +1057,34 @@ struct Engine {
     }
     if (best_q < -1.5f) best_q = parent_q;
 
+    // Optional visit-gated best_q for ApplyDeblunder (excludes noisy low-visit children)
+    float deblunder_best_q = best_q;
+    if (cfg.deblunder_visit_gate != 0) {
+      uint32_t min_gate = std::max<uint32_t>(3u, max_n / 4u);
+      float gated_q = -2.0f;
+      for (int i = 0; i < nc; ++i) {
+        if (n_arr[i] > 0 && (n_arr[i] >= min_gate || i == best_n_ci)) {
+          if (q_arr[i] > gated_q) gated_q = q_arr[i];
+        }
+      }
+      if (gated_q > -1.5f) deblunder_best_q = gated_q;
+    }
+
     // 2. Post-hoc 1-ply SoftTarget(beta) value (Round 4 verified: beats root_q & best_q!)
+    uint32_t min_soft_n = (uint32_t)std::max(1, cfg.soft_min_n);
+    float soft_max_q = -2.0f;
+    for (int i = 0; i < nc; ++i) {
+      if (n_arr[i] >= min_soft_n && q_arr[i] > soft_max_q) soft_max_q = q_arr[i];
+    }
+    if (soft_max_q < -1.5f) {
+      // Fallback to all visited children if none qualify
+      min_soft_n = 1;
+      soft_max_q = best_q;
+    }
     float sw_sum = 0.0f, sw_wl = 0.0f, sw_d = 0.0f;
     for (int i = 0; i < nc; ++i) {
-      if (n_arr[i] == 0) continue;
-      float w = (float)n_arr[i] * std::exp(cfg.soft_beta * (q_arr[i] - best_q));
+      if (n_arr[i] < min_soft_n) continue;
+      float w = (float)n_arr[i] * std::exp(cfg.soft_beta * (q_arr[i] - soft_max_q));
       sw_sum += w;
       sw_wl += w * q_arr[i];
       sw_d  += w * d_arr[i];
@@ -980,10 +1104,11 @@ struct Engine {
         float max_logit = -1e9f;
         float logits[MAX_LEGAL];
         for (int i = 0; i < nc; ++i) {
-          float p = std::max(g.pool[fc + i].prior, 1e-7f);
+          const MNode& ch = g.pool[fc + i];
+          float p = std::max(ch.prior, 1e-7f);
           float q_comp = (n_arr[i] > 0) ? q_arr[i] : fpu_root;
-          // Empirical-Bayes shrinkage toward fpu_root for low-visit moves
-          if (n_arr[i] > 0 && n_arr[i] < 4) {
+          // Empirical-Bayes shrinkage toward fpu_root for low-visit moves (skip proven terminal children!)
+          if (n_arr[i] > 0 && n_arr[i] < 4 && ch.term_state == 0) {
             float alpha = (float)n_arr[i] / ((float)n_arr[i] + 2.0f);
             q_comp = alpha * q_arr[i] + (1.0f - alpha) * fpu_root;
           }
@@ -1132,6 +1257,9 @@ struct Engine {
       }
       smp.mlh = g.reeval_src.mlh;
       std::memcpy(smp.future_board, g.reeval_src.future_board, 64);
+      std::memcpy(smp.future_board_2, g.reeval_src.future_board_2, 64);
+      std::memcpy(smp.tac2, g.reeval_src.tac2, 6 * sizeof(uint64_t));
+      smp.has_fut2 = g.reeval_src.has_fut2;
       smp.opp_move_flat = g.reeval_src.opp_move_flat;
       smp.has_opp_move = g.reeval_src.has_opp_move;
 
@@ -1213,7 +1341,7 @@ struct Engine {
     rec.soft_wdl[0] = soft_w;
     rec.soft_wdl[1] = soft_d;
     rec.soft_wdl[2] = soft_l;
-    rec.best_q = best_q;
+    rec.best_q = deblunder_best_q;
     rec.played_q = q_arr[chosen_ci];
 
     // Sparse policy target (top MAX_POLICY_SPARSE non-zero probabilities)
@@ -1396,6 +1524,13 @@ struct Engine {
           std::memcpy(smp.pol_prob, pr.pol_prob, pr.pol_count * sizeof(float));
         }
         float qb = cfg.q_blend;
+        if (cfg.q_blend_swing_thresh > 0.0f) {
+          float z_wl = z_for_t[0] - z_for_t[2];
+          float soft_wl_t = pr.soft_wdl[0] - pr.soft_wdl[2];
+          if (std::fabs(z_wl - soft_wl_t) > cfg.q_blend_swing_thresh) {
+            qb = std::clamp(cfg.q_blend_swing_val, 0.0f, 1.0f);
+          }
+        }
         // KataGo +10-ply short-term tactical value target stored in smp.z_wdl (same STM POV since +10 is even!)
         int st_t = t + 10;
         float st_w[3];
@@ -1420,6 +1555,18 @@ struct Engine {
         int fut_t = std::min(t + 6, T);
         const Board& fb = (fut_t < T) ? g.traj[fut_t].raw_board : g.root_board;
         fb.export_squares_pov(pr.stm, smp.future_board);
+
+        // Short-horizon future board (+2 plies ahead in ply t's STM POV, masked by has_fut2)
+        if (t + 2 < T) {
+          g.traj[t + 2].raw_board.export_squares_pov(pr.stm, smp.future_board_2);
+          smp.has_fut2 = 1;
+        } else {
+          std::memset(smp.future_board_2, 0, 64);
+          smp.has_fut2 = 0;
+        }
+
+        // 6 pure-rules tactical planes (multi-attacker & hanging pieces, zero inference cost!)
+        compute_tac2_pov(pr.raw_board, smp.tac2);
 
         smp.child_q_count = pr.child_q_count;
         if (pr.child_q_count > 0) {
@@ -1459,6 +1606,9 @@ struct Engine {
             }
             sp.mlh = smp.mlh;
             std::memcpy(sp.future_board, smp.future_board, 64);
+            std::memcpy(sp.future_board_2, smp.future_board_2, 64);
+            std::memcpy(sp.tac2, smp.tac2, 6 * sizeof(uint64_t));
+            sp.has_fut2 = smp.has_fut2;
             sp.opp_move_flat = smp.opp_move_flat;
             sp.has_opp_move = smp.has_opp_move;
             sp.piece_bucket = smp.piece_bucket;
@@ -1505,8 +1655,7 @@ struct Engine {
     #pragma omp parallel for schedule(static)
     for (int b = 0; b < B; ++b) {
       GameSlot& g = games[out_game_ids[b]];
-      uint8_t r0 = 0, r1 = 0;
-      g.leaf_board.pack_lc0(out_boards[b], g.leaf_has_prev ? &g.leaf_prev : nullptr, r0, r1, leaf_tac);
+      g.leaf_board.pack_lc0(out_boards[b], g.leaf_has_prev ? &g.leaf_prev : nullptr, g.leaf_r0, g.leaf_r1, leaf_tac);
       int nm = g.leaf_num_moves;
       out_legal_cnt[b] = (uint16_t)nm;
       uint16_t* dst = out_legal_idx + (size_t)b * MAX_LEGAL;
@@ -1517,6 +1666,12 @@ struct Engine {
       // Pad remaining slots with slot 0 so GPU gather never OOBs
       uint16_t pad_v = (nm > 0) ? dst[0] : 0;
       for (int k = nm; k < MAX_LEGAL; ++k) dst[k] = pad_v;
+    }
+    // Pad short batch tail directly in C++ so fixed-shape CUDA Graph never reads OOB legal indices
+    if (B > 0 && B < G) {
+      std::memset(out_legal_idx + (size_t)B * MAX_LEGAL, 0,
+                  (size_t)(G - B) * MAX_LEGAL * sizeof(uint16_t));
+      for (int b = B; b < G; ++b) out_legal_cnt[b] = 1;
     }
     return B;
   }
@@ -1572,6 +1727,8 @@ struct Engine {
           }
         }
         if (mate_found >= 0) {
+          nd.term_state = 1;
+          nd.mate_ply = 1;
           wl = 1.0f;
           d = 0.0f;
         }
@@ -1585,7 +1742,7 @@ struct Engine {
     for (int b = 0; b < B; ++b) {
       const GameSlot& g = games[game_ids[b]];
       int nm = g.leaf_num_moves;
-      if (nm > 0 && nm <= 128) {
+      if (g.leaf_r0 == 0 && g.leaf_r1 == 0 && nm > 0 && nm <= 128) {
         const float* p_row = legal_probs + (size_t)b * MAX_LEGAL;
         const float* wdl = wdl_3 + (size_t)b * 3;
         SpCacheEntry& ce = nn_cache[g.leaf_board.hash & SP_CACHE_MASK];
@@ -1685,6 +1842,7 @@ using namespace fast_rl;
 
 int sp_sizeof_packed_board() { return (int)sizeof(PackedBoard); }
 int sp_sizeof_train_sample() { return (int)sizeof(TrainSample); }
+int sp_sizeof_config() { return (int)sizeof(SelfPlayConfig); }
 int sp_max_legal() { return MAX_LEGAL; }
 
 void* sp_create(int num_games, const SelfPlayConfig* cfg) {

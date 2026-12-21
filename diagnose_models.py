@@ -74,7 +74,12 @@ def load_model_from_ckpt(ckpt_path: str, use_ema: bool = True):
         use_opp = bool(args.get("opp_aux", False)) or any("opp_q" in k for k in state.keys())
         use_err = bool(args.get("err_head", False)) or any("err_head" in k for k in state.keys())
         use_st = bool(args.get("st_val_aux", False)) or any("st_val_head" in k for k in state.keys())
-        core = build_model(arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp, use_err_head=use_err, use_st_val=use_st).cuda()
+        use_fut2 = bool(args.get("fut2_aux", False)) or any("fut2_head" in k for k in state.keys())
+        use_tac2 = bool(args.get("tac2_aux", False)) or any("tac2_head" in k for k in state.keys())
+        core = build_model(
+            arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp,
+            use_err_head=use_err, use_st_val=use_st, use_fut2_aux=use_fut2, use_tac2_aux=use_tac2,
+        ).cuda()
         core.load_state_dict(state)
 
     core = core.to(torch.bfloat16).eval()
@@ -84,10 +89,47 @@ def load_model_from_ckpt(ckpt_path: str, use_ema: bool = True):
     return core, unpacker, in_c, is_nhwc
 
 
+PHASES = ("open", "mid", "end")
+
+
+def phase_id_of(board: chess.Board) -> int:
+    """Return game phase id: 0=open (>=25pc), 1=mid (13-24pc), 2=end (<=12pc)."""
+    pc = len(board.piece_map())
+    if pc >= 25:
+        return 0
+    if pc >= 13:
+        return 1
+    return 2
+
+
 def extract_dataset(pgn_paths: list[str], min_ply: int = 8, max_positions: int = 4000):
-    """Extract bit-exact PackedBoards, legal lists, played move idx, SF19 flag, and STM outcome."""
+    """Extract bit-exact PackedBoards, legal lists, played move idx, SF19 flag, phase, and STM outcome."""
     lib = load_uci_lib()
-    cfg = UciConfig(1.745, 1.745, 38739.0, 3.894, 0.33, 0.15, 0.0, 0.0, 0.7, 0.0, 1, 1, 0, 1, 0)
+    cfg = UciConfig(
+        cpuct=1.745,
+        cpuct_root=1.745,
+        cpuct_base=38739.0,
+        cpuct_factor=3.894,
+        fpu_red=0.33,
+        fpu_red_root=0.15,
+        soft_beta=0.0,
+        ro_q_weight=0.0,
+        ro_lcb_k=0.7,
+        spf=0.0,
+        minibatch=1,
+        max_coll=1,
+        use_cache=0,
+        compute_tac=1,
+        use_dag=0,
+        use_unc_weight=0,
+        unc_mid=0.215,
+        unc_slope=25.0,
+        unc_base=0.54,
+        unc_scale=0.65,
+        unc_cap=1.22,
+        depth_alpha=0.0,
+        cert_beta=0.0,
+    )
     eng = lib.uci_create(ctypes.byref(cfg))
 
     h_b = torch.empty((1, PACKED_BYTES), dtype=torch.uint8)
@@ -100,6 +142,7 @@ def extract_dataset(pgn_paths: list[str], min_ply: int = 8, max_positions: int =
     target_slot_list = []
     outcome_list = []   # 0=W, 1=D, 2=L from STM POV
     is_sf_list = []
+    phase_list = []     # 0=open (>=25pc), 1=mid (13-24pc), 2=end (<=12pc)
     next_pair_list = [] # (idx_t, idx_t+1) for consecutive plies in same game
 
     try:
@@ -151,6 +194,7 @@ def extract_dataset(pgn_paths: list[str], min_ply: int = 8, max_positions: int =
                                     target_slot_list.append(slot)
                                     outcome_list.append(out_cls)
                                     is_sf_list.append(is_sf)
+                                    phase_list.append(phase_id_of(board))
                                     if prev_sample_idx == cur_idx - 1 and prev_sample_idx >= 0:
                                         next_pair_list.append((prev_sample_idx, cur_idx))
                                     prev_sample_idx = cur_idx
@@ -170,6 +214,7 @@ def extract_dataset(pgn_paths: list[str], min_ply: int = 8, max_positions: int =
         "tgt_slot": torch.tensor(target_slot_list, dtype=torch.int64),
         "outcome": torch.tensor(outcome_list, dtype=torch.int64),
         "is_sf": torch.tensor(is_sf_list, dtype=torch.bool),
+        "phase": torch.tensor(phase_list, dtype=torch.int64),
         "pairs": np.array(next_pair_list, dtype=np.int64),
     }
 
@@ -219,13 +264,15 @@ def compute_ece(q_pred: np.ndarray, q_true: np.ndarray, n_bins: int = 10) -> flo
 
 
 @torch.no_grad()
-def evaluate_ckpt(name: str, ckpt_path: str, ds: dict, batch_size: int = 256):
+def evaluate_ckpt(name: str, ckpt_path: str, ds: dict, batch_size: int = 256, eval_child_q: bool = False):
     core, unpacker, in_c, is_nhwc = load_model_from_ckpt(ckpt_path, use_ema=True)
     N = len(ds["boards"])
     arange_leg = torch.arange(UCI_MAX_LEGAL, device="cuda", dtype=torch.int64).unsqueeze(0)
 
+    want_cq = bool(eval_child_q and hasattr(core, "forward_train") and hasattr(core, "cq_q") and hasattr(core, "cq_k"))
     all_leg_logits = []
     all_wdl_logits = []
+    all_leg_cq = []
 
     for i in range(0, N, batch_size):
         b = ds["boards"][i:i + batch_size].cuda()
@@ -234,7 +281,15 @@ def evaluate_ckpt(name: str, ckpt_path: str, ds: dict, batch_size: int = 256):
         x = unpacker(b, dtype=torch.bfloat16)
         if is_nhwc:
             x = x.to(memory_format=torch.channels_last)
-        pol, wdl_l, _ = core.forward_infer(x)
+        if want_cq:
+            out_d = core.forward_train(x)
+            pol = out_d["pol"]
+            wdl_l = out_d["wdl"]
+            cq_1858 = out_d.get("child_q", None)
+            if cq_1858 is not None:
+                all_leg_cq.append(cq_1858.float().gather(1, li).cpu())
+        else:
+            pol, wdl_l, _ = core.forward_infer(x)
         leg_l = pol.float().gather(1, li)
         leg_l = leg_l.masked_fill(arange_leg >= lc, -1e9)
         all_leg_logits.append(leg_l.cpu())
@@ -245,6 +300,7 @@ def evaluate_ckpt(name: str, ckpt_path: str, ds: dict, batch_size: int = 256):
     tgt = ds["tgt_slot"]
     out = ds["outcome"]
     sf_m = ds["is_sf"]
+    phase = ds["phase"]
     lc_cpu = ds["leg_cnt"]
 
     # Policy stats at T=1.0 and T=1.15
@@ -314,6 +370,101 @@ def evaluate_ckpt(name: str, ckpt_path: str, ds: dict, batch_size: int = 256):
     # Signed bias Q(s_t) + Q(s_{t+1}) (should be ~0 if STM symmetric)
     stm_bias = float(np.mean(q_pred[pairs[:, 0]] + q_pred[pairs[:, 1]])) if len(pairs) > 0 else 0.0
 
+    # Phase-stratified metrics (open: >=25pc, mid: 13-24pc, end: <=12pc)
+    phase_np = phase.numpy()
+    by_phase = {}
+    for ph_id, ph_name in enumerate(PHASES):
+        ph_m = (phase == ph_id)
+        sf_ph_m = sf_m & ph_m
+        n_ph = int(ph_m.sum().item())
+        n_sf_ph = int(sf_ph_m.sum().item())
+        if n_sf_ph > 0:
+            ph_sf_logits = leg_logits[sf_ph_m]
+            ph_sf_tgt = tgt[sf_ph_m]
+            ph_sf_top5 = top5_idx[sf_ph_m]
+            ph_top1 = float((ph_sf_top5[:, 0] == ph_sf_tgt).float().mean().item() * 100.0)
+            ph_top3 = float((ph_sf_top5[:, :3] == ph_sf_tgt.unsqueeze(1)).any(dim=-1).float().mean().item() * 100.0)
+            ph_tp, ph_nll_opt = optimize_temperature_policy(ph_sf_logits, ph_sf_tgt)
+        else:
+            ph_top1 = ph_top3 = ph_tp = ph_nll_opt = float("nan")
+        if n_ph > 0:
+            ph_m_np = (phase_np == ph_id)
+            ph_wdl_nll = float(F.cross_entropy(wdl_logits[ph_m], out[ph_m]).item())
+            ph_q_mse = float(np.mean((q_pred[ph_m_np] - q_true[ph_m_np]) ** 2))
+        else:
+            ph_wdl_nll = ph_q_mse = float("nan")
+        if len(pairs) > 0:
+            ph_pairs = pairs[phase_np[pairs[:, 0]] == ph_id]
+            ph_jitter = float(np.mean(np.abs(q_pred[ph_pairs[:, 0]] + q_pred[ph_pairs[:, 1]]))) if len(ph_pairs) > 0 else float("nan")
+        else:
+            ph_jitter = float("nan")
+        by_phase[ph_name] = {
+            "n": n_ph,
+            "n_sf": n_sf_ph,
+            "top1": ph_top1,
+            "top3": ph_top3,
+            "t_pol_star": ph_tp,
+            "nll_opt": ph_nll_opt,
+            "wdl_nll": ph_wdl_nll,
+            "q_mse": ph_q_mse,
+            "jitter": ph_jitter,
+        }
+
+    # Optional child_q head evaluation
+    child_q_stats = None
+    if eval_child_q:
+        if all_leg_cq:
+            leg_cq = torch.cat(all_leg_cq, dim=0)  # [N, 218] in [-1, 1] from STM POV
+            cq_played = leg_cq.gather(1, tgt.unsqueeze(1)).squeeze(1).numpy()
+            cq_mse_z = float(np.mean((cq_played - q_true) ** 2))
+            cq_mae_z = float(np.mean(np.abs(cq_played - q_true)))
+
+            leg_cq_masked = leg_cq.masked_fill(~valid_mask, -1e9)
+            cq_top3_idx = leg_cq_masked.topk(min(3, leg_cq_masked.shape[1]), dim=-1).indices
+            if int(sf_m.sum().item()) > 0:
+                sf_cq_top3 = cq_top3_idx[sf_m]
+                cq_sf_top1 = float((sf_cq_top3[:, 0] == sf_tgt).float().mean().item() * 100.0)
+                cq_sf_top3 = float((sf_cq_top3 == sf_tgt.unsqueeze(1)).any(dim=-1).float().mean().item() * 100.0)
+                cq_max_sf = leg_cq_masked[sf_m].max(dim=-1).values
+                cq_at_sf = leg_cq[sf_m].gather(1, sf_tgt.unsqueeze(1)).squeeze(1)
+                cq_sf_regret = float((cq_max_sf - cq_at_sf).mean().item())
+            else:
+                cq_sf_top1 = cq_sf_top3 = cq_sf_regret = float("nan")
+
+            # Per-position std across legal moves (detects collapsed child_q head)
+            cq_zero = torch.where(valid_mask, leg_cq, torch.zeros_like(leg_cq))
+            cq_mean = cq_zero.sum(dim=-1, keepdim=True) / lc_cpu.unsqueeze(1).float()
+            cq_var = torch.where(valid_mask, (leg_cq - cq_mean) ** 2, torch.zeros_like(leg_cq)).sum(dim=-1) / lc_cpu.float()
+            cq_spread = float(cq_var.sqrt().mean().item())
+
+            # 1-ply Bellman consistency: child_q(s_t, a_t) vs -Q_val(s_{t+1})
+            if len(pairs) > 0:
+                cq_t = cq_played[pairs[:, 0]]
+                q_next_stm = -q_pred[pairs[:, 1]]
+                cq_next_mae = float(np.mean(np.abs(cq_t - q_next_stm)))
+                cq_next_mse = float(np.mean((cq_t - q_next_stm) ** 2))
+                if np.std(cq_t) > 1e-8 and np.std(q_next_stm) > 1e-8:
+                    cq_next_corr = float(np.corrcoef(cq_t, q_next_stm)[0, 1])
+                else:
+                    cq_next_corr = float("nan")
+            else:
+                cq_next_mae = cq_next_mse = cq_next_corr = float("nan")
+
+            child_q_stats = {
+                "present": True,
+                "mse_z": cq_mse_z,
+                "mae_z": cq_mae_z,
+                "next_mae": cq_next_mae,
+                "next_mse": cq_next_mse,
+                "next_corr": cq_next_corr,
+                "sf_top1": cq_sf_top1,
+                "sf_top3": cq_sf_top3,
+                "sf_regret": cq_sf_regret,
+                "spread": cq_spread,
+            }
+        else:
+            child_q_stats = {"present": False}
+
     return {
         "name": name, "in_c": in_c,
         "H_10": float(ent_10.mean()), "H_115": float(ent_115.mean()),
@@ -327,7 +478,15 @@ def evaluate_ckpt(name: str, ckpt_path: str, ds: dict, batch_size: int = 256):
         "abs_q": abs_q, "q_gt80": q_over80, "q_gt95": q_over95, "d_pred": float(d_pred.mean()), "emp_draw": emp_draw,
         "wdl_nll": wdl_nll_10, "t_val_star": t_val_star, "wdl_nll_opt": wdl_nll_opt,
         "q_mse": q_mse, "ece": ece, "jitter": jitter, "stm_bias": stm_bias,
+        "by_phase": by_phase,
+        "child_q": child_q_stats,
     }
+
+
+def _fmt(val: float, spec: str, suffix: str = "") -> str:
+    if math.isnan(val):
+        return "N/A"
+    return f"{val:{spec}}{suffix}"
 
 
 def main():
@@ -335,6 +494,11 @@ def main():
     ap.add_argument("--models", nargs="+", required=True, help="One or more .pt checkpoints to evaluate")
     ap.add_argument("--pgns", nargs="+", required=True, help="Held-out match PGN(s) to extract positions from")
     ap.add_argument("--max-pos", type=int, default=2500)
+    ap.add_argument(
+        "--eval-child-q",
+        action="store_true",
+        help="Also evaluate auxiliary child_q head accuracy (if present on the model)",
+    )
     args = ap.parse_args()
 
     pgns = [p for p in args.pgns if Path(p).exists()]
@@ -344,9 +508,20 @@ def main():
     ds = extract_dataset(pgns, min_ply=8, max_positions=args.max_pos)
     n_tot = len(ds["boards"])
     n_sf = int(ds["is_sf"].sum().item())
-    print(f"[DATA] Extracted {n_tot} positions ({n_sf} independent SF moves, {len(ds['pairs'])} consecutive ply pairs)\n", flush=True)
+    ph_counts = [int((ds["phase"] == i).sum().item()) for i in range(3)]
+    print(
+        f"[DATA] Extracted {n_tot} positions ({n_sf} independent SF moves, {len(ds['pairs'])} consecutive ply pairs; "
+        f"open={ph_counts[0]}, mid={ph_counts[1]}, end={ph_counts[2]})\n",
+        flush=True,
+    )
 
-    rows = [evaluate_ckpt(Path(p).parent.name + "/" + Path(p).stem, p, ds) for p in args.models if Path(p).exists()]
+    rows = [
+        evaluate_ckpt(Path(p).parent.name + "/" + Path(p).stem, p, ds, eval_child_q=args.eval_child_q)
+        for p in args.models
+        if Path(p).exists()
+    ]
+    if not rows:
+        raise SystemExit("No existing model checkpoints provided via --models.")
 
     print("=== 1. POLICY SHARPNESS & OVERCONFIDENCE ===")
     print(f"{'Model':22s} | {'H(1.0)':>6s} {'H(1.15)':>7s} {'e^H':>5s} | {'LogStd':>6s} {'Margin':>6s} | {'P1':>5s} {'P3':>5s} {'P5':>5s} {'P1>80%':>6s}")
@@ -362,6 +537,37 @@ def main():
     print(f"{'Model':22s} | {'E|Q|':>5s} {'|Q|>.8':>6s} {'|Q|>.95':>7s} {'E[D]':>5s} (emp={rows[0]['emp_draw']:.3f}) | {'WDL_NLL':>7s} {'T_val*':>6s} {'NLL*':>6s} | {'Q_MSE':>6s} {'ECE':>5s} | {'Jitter':>6s} {'Bias':>6s}")
     for r in rows:
         print(f"{r['name'][:22]:22s} | {r['abs_q']:5.3f} {r['q_gt80']:5.1f}% {r['q_gt95']:6.1f}% {r['d_pred']:5.3f}             | {r['wdl_nll']:7.3f} {r['t_val_star']:6.2f} {r['wdl_nll_opt']:6.3f} | {r['q_mse']:6.4f} {r['ece']:5.3f} | {r['jitter']:6.4f} {r['stm_bias']:+6.4f}")
+
+    print("\n=== 4. PHASE-STRATIFIED METRICS (open: >=25pc, mid: 13-24pc, end: <=12pc) ===")
+    print(f"{'Model':22s} | {'Phase':>5s} {'N/SF':>9s} | {'Top1':>6s} {'Top3':>6s} {'NLL*':>6s} {'T_p*':>5s} | {'WDL_NLL':>7s} {'Q_MSE':>6s} {'Jitter':>6s}")
+    for r in rows:
+        for ph_name in PHASES:
+            p = r["by_phase"][ph_name]
+            ns = f"{p['n']}/{p['n_sf']}"
+            print(
+                f"{r['name'][:22]:22s} | {ph_name:>5s} {ns:>9s} | "
+                f"{_fmt(p['top1'], '5.1f', '%'):>6s} {_fmt(p['top3'], '5.1f', '%'):>6s} "
+                f"{_fmt(p['nll_opt'], '6.3f'):>6s} {_fmt(p['t_pol_star'], '5.2f'):>5s} | "
+                f"{_fmt(p['wdl_nll'], '7.3f'):>7s} {_fmt(p['q_mse'], '6.4f'):>6s} {_fmt(p['jitter'], '6.4f'):>6s}"
+            )
+
+    if args.eval_child_q:
+        print("\n=== 5. AUXILIARY CHILD-Q HEAD ACCURACY ===")
+        print(
+            f"{'Model':22s} | {'CQ_MSEz':>7s} {'CQ_MAEz':>7s} | {'1plyMAE':>7s} {'1plyMSE':>7s} {'1plyR':>6s} | "
+            f"{'SF_T1':>6s} {'SF_T3':>6s} {'Regret':>6s} {'Spread':>6s}"
+        )
+        for r in rows:
+            cq = r["child_q"]
+            if not cq or not cq.get("present", False):
+                print(f"{r['name'][:22]:22s} | N/A (model has no child_q head)")
+            else:
+                print(
+                    f"{r['name'][:22]:22s} | {_fmt(cq['mse_z'], '7.4f'):>7s} {_fmt(cq['mae_z'], '7.4f'):>7s} | "
+                    f"{_fmt(cq['next_mae'], '7.4f'):>7s} {_fmt(cq['next_mse'], '7.4f'):>7s} {_fmt(cq['next_corr'], '6.3f'):>6s} | "
+                    f"{_fmt(cq['sf_top1'], '5.1f', '%'):>6s} {_fmt(cq['sf_top3'], '5.1f', '%'):>6s} "
+                    f"{_fmt(cq['sf_regret'], '6.3f'):>6s} {_fmt(cq['spread'], '6.3f'):>6s}"
+                )
 
 
 if __name__ == "__main__":

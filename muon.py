@@ -31,10 +31,12 @@ class MuonAdamW:
         momentum: float = 0.95,
         weight_decay: float = 1e-4,
         weight_decay_muon: float | None = None,
+        weight_decay_val: float = 0.0,
         ns_steps: int = 5,
     ):
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
+        adam_val_decay: List[torch.nn.Parameter] = []
         adam_nodecay: List[torch.nn.Parameter] = []
 
         for name, p in model.named_parameters():
@@ -46,7 +48,10 @@ class MuonAdamW:
             if (p.ndim == 2 or p.ndim == 4) and not is_head_or_embed and min(p.shape[0], p.numel() // p.shape[0]) >= 16:
                 muon_params.append(p)
             elif p.ndim >= 2 and "norm" not in name and "bias" not in name:
-                adam_decay.append(p)
+                if weight_decay_val > 0.0 and ("val_proj" in name or "val_fc" in name):
+                    adam_val_decay.append(p)
+                else:
+                    adam_decay.append(p)
             else:
                 adam_nodecay.append(p)
 
@@ -57,6 +62,7 @@ class MuonAdamW:
         self.momentum = momentum
         self.weight_decay = weight_decay
         self.weight_decay_muon = weight_decay if weight_decay_muon is None else weight_decay_muon
+        self.weight_decay_val = weight_decay_val
         self.ns_steps = ns_steps
         self.bufs = [torch.zeros_like(p) for p in muon_params]
 
@@ -72,11 +78,15 @@ class MuonAdamW:
             aspect = math.sqrt(max(1.0, r / c))
             self.shape_groups.append((r, c, r > c, aspect, idxs))
 
+        adam_groups = [
+            {"params": adam_decay, "weight_decay": weight_decay},
+            {"params": adam_nodecay, "weight_decay": 0.0},
+        ]
+        if adam_val_decay:
+            adam_groups.append({"params": adam_val_decay, "weight_decay": weight_decay_val})
+
         self.adam = torch.optim.AdamW(
-            [
-                {"params": adam_decay, "weight_decay": weight_decay},
-                {"params": adam_nodecay, "weight_decay": 0.0},
-            ],
+            adam_groups,
             lr=lr_adam,
             betas=(0.9, 0.98),
             eps=1e-8,
