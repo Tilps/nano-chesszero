@@ -483,4 +483,32 @@
   - **S5 (`A3 --kld-min-gain 2e-5`):** **`13W-12L-35D` (`50.83%`, `+5.79 ± 37.74 Elo`, `nElo +13.54`, `LLR +0.07`, `LOS 61.9%`, `Ptnml [0,5,19,6,0]`, `d=15.18/15.17`, `avg_ms 103.1/102.4`)**
 - **Verdict:** All 5 remain opt-in default-OFF. Only **A1 (`PUCT-V`, `+11.6 Elo`, `LOS 66.6%`, `+0.05` deeper despite `-11.6%` NPS)** and **A3 (`KLDGain`, `+5.8 Elo`, `LOS 61.9%`, 0 NPS cost)** trended positive; **A4 (`prior_damp_blunder`)** held `48.33%` despite a `-17.9%` NPS hit (`coll/b 52.9 -> 95.4`), making all three strong revisitable candidates at longer TCs or on larger/slower networks.
 
+---
+
+## Phase 9 — Track 1 `hybrid_6c128_2a160` Breakthrough & Track 3 Literature Probes (`Attempt 23` — New All-Time 1-Hour Champion!)
+
+### 9.1 Isolated 10-Minute Probes (`P1–P4`, `600s`, `--seed 5001`, vs `runs/exp1_pad_10m/final.pt`, 200g, `0` forfeits)
+- **P1 (`exp_t1_6c128_2a160_10m` — Track 1 Explicit `hybrid_6c128_2a160` direct, `2.95M` params, `C_conv=128` + `conv_to_attn(128->160)` + `C_attn=160` & `160` heads, no growth):**
+  - **Training:** `181.1M` evals (**`309.3k/s` avg, `363k/s` late = `+49%` vs `pad`!**), `5,978` steps (`+16.1%`), **0 spikes** (`max_gn=1.327`).
+  - **Kiwipete UCI NPS (`1500ms`):** **`196.6k` NPS (`+21.0%` vs `pad` `162.4k`)**.
+  - **Diagnostics:** 10m-record policy (`Top3=62.4%`, `Top5=77.1%`, **`NLL*=2.113`** vs `pad 2.150`; mid `Top1=37.8%`, `NLL*=2.075`, `Q_MSE=0.3396` vs `pad 0.3504`), overall `Q_MSE=0.2968`, `ECE=0.054`.
+  - **H2H vs `exp1_pad_10m` (`40g` each):** `10,000n` **`17W-15L-8D` (`52.50%`, `+17.4 ± 105.2 Elo`, LOS `63.1%`)**; **`4+0.04` TC: `19W-8L-13D` (`63.75%`, `+98.1 ± 82.0 Elo`, LOS `99.42%`, `PairsRatio 3.33`, `Ptnml [0,3,7,6,4]`, zero 0-2 sweeps!)** -> **MASSIVE KEEP!**
+- **P2 (`exp_b3_hlgauss_10m` — Track 3 `B3` 31-bin `--hl-gauss --hl-gauss-weight 0.40`):** `148.7M` evals (`5,162` steps), 1 spike (`max_gn=2.01`, `75%` grad clip), softer diagnostics (`WDL_NLL 0.920`, `Q_MSE 0.3170`), `10k` H2H `13W-14L-13D` (`48.75%`, `-8.7 ± 83.2 Elo`) -> **DEFER** (weight `0.40` over-clipped; revisit at `w=0.05..0.10`).
+- **P3 (`exp_b1_cwd_10m` — Track 3 `B1` `--cwd --muon-mom-warmup 300 --wd-muon 0.008`):** `155.0M` evals (`5,554` steps, `+7.8%`), `0` spikes (`max_gn=1.40`), `Top1=34.9%`, `ECE=0.034`, `end Q_MSE=0.0953`, `WDL_NLL=0.949`, `10k` H2H `13W-14L-13D` (`48.75%`, `-8.7 ± 83.2 Elo`) -> **NEUTRAL/DEFER**.
+- **P4 (`exp_c1_gstem_10m` — Track 3 `C1` `--global-stem`):** `143.0M` evals (`4,769` steps), `-8.7%` Kiwipete NPS (`167.8k` vs `183.7k`), `Q_MSE=0.3330`, `10k` H2H **`8W-26L-6D` (`27.50%`, `-168.4 ± 81.7 Elo`, LOS `0.00%`, 0 winning pairs!)** -> **HARD REJECT**.
+
+### 9.2 `Attempt 23` (`runs/attempt_23/final.pt`, 1 Hour — NEW ALL-TIME 1-HOUR CHAMPION, `hybrid_6c128_2a160` Direct!)
+- **Recipe:** Direct `hybrid_6c128_2a160` (`2.95M` params, no growth stage, `--seed 2301`) + exact `Attempt 21` flags (`v7`, W1.1 Raw CUDAGraph, `--tac-aux --opp-aux --fut2-aux --tac2-aux`, `--wd-muon 0.004`, `--cd-start 0.72`, `sample_reuse 1.25->1.50` after `0.45`, `resign=0.90 (14%)`).
+- **Totals (ALL-TIME 1h VOLUME RECORD):** `3,585.69s` (`59m 46s`), **`396,340` games**, `31.02M` moves, **`1,148,344,088` evals (`320,258/s` avg, `361.6k/s` late!)**, **`40,788` steps (`+21.8%` vs A21)**, **0 spikes** (`max_gn=1.082`, final `gn=0.48`, `0%` clip), `sp_ovh=6.09%`, bounded weights (`tac_head=15.47`, `stem.0=7.18`, `convs.3.c1=5.57`).
+- **Offline Diagnostics (2,500 held-out SF11/12 pos — ALL-TIME 1h RECORDS + OVERALL JITTER RECORD):**
+  - `Top1=40.4%`, `Top3=70.6%`, `Top5=83.5%`, **`NLL*=1.850`** (`mid 1.864`, `end 1.616`), **`WDL_NLL=0.701` (`NLL*=0.691`)**, `Q_MSE=0.2357`, **`Jitter=0.1022` (ALL-TIME RECORD — beats 2h `run_2h_4` `0.1053` and `run_2h_6` `0.1043` in ALL 3 phases!)**, `Bias=-0.0106`.
+  - Kiwipete `1500ms` telemetry: GPU wait **4.7× faster** (`w=22.8ms` vs `a21` `107.2ms`), **`+3.4` plies deeper** (`d=23.7` vs `20.3`) — GPU forward is now almost 100% hidden behind async CPU gather!
+- **Playing Strength (`W0.2a + --cpuct-factor 2.0`, `--concurrency 1 --pst 1.45 --vst 0.90`, `120/120` clean games, `0` forfeits):**
+  - **1-Hour Champion H2H (`4+0.04` TC, 40g) vs `Attempt 21`:** **`16W-5L-19D` (`63.75%`, `+98.1 ± 77.4 Elo`, `nElo +146.8`, LOS `99.62%`, `PairsRatio 4.50`, `Ptnml [0,2,9,5,4]`, zero 0-2 sweeps!)**
+  - **Canonical `8+0.08` vs 1-core `Stockfish 11` (40g):** **`20W-8L-12D` (`65.00%`, `+107.5 ± 78.3 Elo`, `nElo +160.8`, LOS `99.83%`, `PairsRatio 5.00`, `Ptnml [0,2,8,6,4]`, zero 0-2 sweeps!)** — **ALL-TIME RECORD across BOTH 1h AND 2h rungs!**
+  - **Canonical `8+0.08` vs 1-core `Stockfish 12 NNUE` (40g):** **`9W-17L-14D` (`40.00%`, `-70.4 ± 53.1 Elo`, `Ptnml [0,10,8,2,0]`, zero 0-2 sweeps!)** — **`+66.6 Elo` over `Attempt 21` (`31.25%`)**, tying all three 2-hour models (`run_2h_4/5/6`: `40.00%`) in half the training time!
+  - **Pooled 80g vs `SF11_1t + SF12_1t`:** **`29W-25L-26D` (`52.50%`, `+17.4 Elo`)** — beats EVERY prior 1h AND 2h champion (`a21 45.6%`, `r2h6 48.75%`, `r2h4 51.25%`)!
+- **80-Game Autopsy (`scripts/analyze_games.py`):** **All-time best middlegame blunder rate `0.80%`** (vs `r2h6 0.99%`, `a21 1.00%`, `r2h4 1.12%`), **all-time best middlegame raw NN `Q_MSE_sf=0.0905`** (vs `r2h6 0.1042`, `r2h4 0.1137`), raw value blindness down to **`64%`** (from `80%`), `+0.3..+0.5` plies deeper in every move-number bucket!
+
+
 
