@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce our 1-hour from-scratch tabula rasa RL champion (Attempt 21: 60.00% / +70 Elo, LOS 96.0% vs 1-core SF11; 31.25% vs 1-core SF12 NNUE; 909M evals, 0 spikes).
+# Reproduce our 1-hour from-scratch tabula rasa RL champion (Attempt 23: hybrid_6c128_2a160 direct, 65.00% / +108 Elo, LOS 99.83% vs 1-core SF11; 40.00% vs 1-core SF12 NNUE; 1.148B evals, 0 spikes).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -15,10 +15,8 @@ make data
 exec "$PYTHON" train.py \
   --run-dir "$RUN_DIR" \
   --duration 3600 \
-  --arch hybrid_6c2a_128 \
-  --grow-arch hybrid_6c2a_160 \
-  --grow-frac 0.34 \
-  --grow-lr-scale 0.78 \
+  --arch hybrid_6c128_2a160 \
+  --grow-arch "" \
   --grad-clip 1.5 \
   --in-c 34 \
   --tac-aux \
@@ -51,4 +49,4 @@ exec "$PYTHON" train.py \
   --td-lambda 0.97 \
   --surprise-weight 0.0 \
   --save-every 900 \
-  --seed 2101
+  --seed 2301
