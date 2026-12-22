@@ -3,8 +3,10 @@
 # with W1.1 Raw Dual-Slot Self-Play CUDAGraph + Wave 2.2 pure-rules --fut2-aux --tac2-aux (0% UCI cost).
 # Verified 2-hour milestones:
 #   - run_2h_4 (+ W0.2a UCI & cpuct_factor=2.0): 50.00% (14-14-12) vs 32-thread SF8 (66-70M NPS),
-#     62.50% (+89 Elo, LOS 99.72%) vs 1-core SF11, 42.50% vs 1-core SF12 NNUE, 33.75% vs 1-core SF13 NNUE.
-#   - run_2h_5 (with --fut2-aux --tac2-aux): 52.0% H2H over run_2h_4 (100g), 35.00% vs 1-core SF13 NNUE.
+#     62.50% (+89 Elo, LOS 99.72%) vs 1-core SF11, 42.50% (40.00% W0.2a) vs 1-core SF12 NNUE, 33.75% vs SF13 NNUE.
+#   - run_2h_5 (_val + --fut2-aux --tac2-aux): 52.0% H2H over run_2h_4 (100g), 40.00% vs SF12 NNUE, 35.00% vs SF13 NNUE.
+#   - run_2h_6 (this exact recipe): 1,838.4M evals (255.8k/s), 0 spikes, 57.50% (+53 Elo, LOS 93.2%) vs 1-core SF11,
+#     40.00% vs 1-core SF12 NNUE, 30.00% vs SF13 NNUE, all-time best Top5=84.2% & Jitter=0.1043.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
