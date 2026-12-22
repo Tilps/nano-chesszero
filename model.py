@@ -488,6 +488,29 @@ class HybridConvAttnNet(nn.Module):
         err = F.softplus(self.err_head(v)) if self.use_err_head else torch.full_like(mlh, 0.25)
         return pol, wdl_logits, mlh, err
 
+    def forward_infer_cq(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fast inference forward returning (pol, wdl_logits, mlh, cq_1858) for opt-in child_q prior."""
+        t = self._trunk(x)
+        pol = self.policy_head(t)
+        v = self._value_trunk(t)
+        wdl_logits = self.wdl_head(v)
+        mlh = self.mlh_head(v)
+        cq_mat = torch.bmm(self.cq_q(t), self.cq_k(t).transpose(1, 2)) * (32.0 ** -0.5)
+        cq_1858 = torch.tanh(cq_mat.reshape(x.shape[0], 4096).index_select(1, self.policy_head.flat_idx))
+        return pol, wdl_logits, mlh, cq_1858
+
+    def forward_infer_full_cq(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fast inference forward returning (pol, wdl_logits, mlh, err, cq_1858)."""
+        t = self._trunk(x)
+        pol = self.policy_head(t)
+        v = self._value_trunk(t)
+        wdl_logits = self.wdl_head(v)
+        mlh = self.mlh_head(v)
+        err = F.softplus(self.err_head(v)) if self.use_err_head else torch.full_like(mlh, 0.25)
+        cq_mat = torch.bmm(self.cq_q(t), self.cq_k(t).transpose(1, 2)) * (32.0 ** -0.5)
+        cq_1858 = torch.tanh(cq_mat.reshape(x.shape[0], 4096).index_select(1, self.policy_head.flat_idx))
+        return pol, wdl_logits, mlh, err, cq_1858
+
     def forward_train(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         """Full training forward including rules-only dense auxiliary heads."""
         t = self._trunk(x)
@@ -572,6 +595,14 @@ class FastChessformerNet(nn.Module):
         pol = self.policy_head(t)
         v = F.silu(self.val_fc(F.silu(self.val_proj(t)).flatten(1)))
         return pol, self.wdl_head(v), self.mlh_head(v)
+
+    def forward_infer_cq(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        t = self._trunk(x)
+        pol = self.policy_head(t)
+        v = F.silu(self.val_fc(F.silu(self.val_proj(t)).flatten(1)))
+        cq_mat = torch.bmm(self.cq_q(t), self.cq_k(t).transpose(1, 2)) * (32.0 ** -0.5)
+        cq_1858 = torch.tanh(cq_mat.reshape(x.shape[0], 4096).index_select(1, self.policy_head.flat_idx))
+        return pol, self.wdl_head(v), self.mlh_head(v), cq_1858
 
     def forward_train(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         t = self._trunk(x)

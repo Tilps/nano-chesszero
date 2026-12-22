@@ -156,7 +156,7 @@ def fuse_conv_bn_inplace(mod: nn.Module) -> None:
 class FusedUciInfer(nn.Module):
     def __init__(self, unpacker: BitboardUnpacker, core: nn.Module, is_nhwc: bool,
                  inv_pst: float, inv_vst: float = 1.0, infer_dtype=torch.float16,
-                 need_err: bool = False):
+                 need_err: bool = False, cq_pol_beta: float = 0.0):
         super().__init__()
         self.unp = unpacker
         self.core = core
@@ -165,13 +165,22 @@ class FusedUciInfer(nn.Module):
         self.inv_vst = inv_vst
         self.infer_dtype = infer_dtype
         self.need_err = need_err and hasattr(core, "forward_infer_full")
+        self.cq_pol_beta = float(cq_pol_beta)
+        self.use_cq_pol = (self.cq_pol_beta != 0.0) and hasattr(core, "cq_q") and hasattr(core, "forward_infer_cq")
         self.register_buffer("arange_leg", torch.arange(UCI_MAX_LEGAL, dtype=torch.int64).unsqueeze(0))
 
     def forward(self, b_u8, leg_u16, leg_cnt_u16):
         x = self.unp(b_u8, dtype=self.infer_dtype)
         if self.nhwc:
             x = x.to(memory_format=torch.channels_last)
-        if self.need_err:
+        cq = None
+        if self.use_cq_pol:
+            if self.need_err and hasattr(self.core, "forward_infer_full_cq"):
+                pol, wdl_l, mlh, err, cq = self.core.forward_infer_full_cq(x)
+                err_sig = err.float().clamp_min(1e-4).sqrt().squeeze(-1)
+            else:
+                pol, wdl_l, mlh, cq = self.core.forward_infer_cq(x)
+        elif self.need_err:
             pol, wdl_l, mlh, err = self.core.forward_infer_full(x)
             err_sig = err.float().clamp_min(1e-4).sqrt().squeeze(-1)
         else:
@@ -179,6 +188,8 @@ class FusedUciInfer(nn.Module):
         li = leg_u16.to(torch.int64)
         lc = leg_cnt_u16.to(torch.int64).unsqueeze(1)
         leg_logits = pol.float().gather(1, li) * self.inv_pst
+        if cq is not None:
+            leg_logits = leg_logits + self.cq_pol_beta * cq.float().gather(1, li)
         leg_logits = leg_logits.masked_fill(self.arange_leg >= lc, -1e9)
         leg_probs = F.softmax(leg_logits, dim=-1)
         wdl_probs = F.softmax(wdl_l.float() * self.inv_vst, dim=-1)
@@ -208,7 +219,8 @@ class NativeUciRunner:
                  prior_damp_min_visits: int = 8, prior_damp_ramp_k: float = 24.0,
                  prior_damp_floor: float = 0.05,
                  fresh_ro_min_share: float = 0.0, fresh_ro_max_leader_share: float = 0.10,
-                 fresh_ro_min_q_margin: float = 0.015, fresh_ro_min_nodes: int = 64):
+                 fresh_ro_min_q_margin: float = 0.015, fresh_ro_min_nodes: int = 64,
+                 cq_pol_beta: float = 0.0):
         self.ckpt_path = ckpt_path
         self.use_ema = use_ema
         self.mb = minibatch
@@ -260,6 +272,7 @@ class NativeUciRunner:
         self.fresh_ro_max_leader_share = fresh_ro_max_leader_share
         self.fresh_ro_min_q_margin = fresh_ro_min_q_margin
         self.fresh_ro_min_nodes = max(1, int(fresh_ro_min_nodes))
+        self.cq_pol_beta = float(cq_pol_beta)
         self.reuse_ema = 0.30
         self.nps_ema = 160000.0
         self.need_err = False
@@ -319,7 +332,7 @@ class NativeUciRunner:
         unpacker = BitboardUnpacker(in_c=in_c).cuda()
         fused = FusedUciInfer(
             unpacker, core, is_nhwc, 1.0 / self.pst, 1.0 / self.vst,
-            infer_dtype=infer_dtype, need_err=self.need_err,
+            infer_dtype=infer_dtype, need_err=self.need_err, cq_pol_beta=self.cq_pol_beta,
         ).cuda().eval()
         self.infer = torch.compile(fused, mode="max-autotune-no-cudagraphs") if self.compile_graph else fused
         mb = self.mb
@@ -916,6 +929,7 @@ def main():
     ap.add_argument("--fresh-ro-max-leader-share", type=float, default=0.10, help="fresh_visit_readout max stale-leader fresh share")
     ap.add_argument("--fresh-ro-min-q-margin", type=float, default=0.015, help="fresh_visit_readout min Q advantage over stale leader")
     ap.add_argument("--fresh-ro-min-nodes", type=int, default=64, help="fresh_visit_readout min fresh visits on move and challenger")
+    ap.add_argument("--cq-pol-beta", type=float, default=0.0, help="Opt-in child_q logit bonus added onto legal policy logits before softmax (0=OFF)")
     args = ap.parse_args()
     fresh_ro_min_share = args.fresh_ro_min_share if args.fresh_ro_min_share > 0.0 else (0.65 if args.fresh_visit_readout else 0.0)
     runner = NativeUciRunner(
@@ -943,6 +957,7 @@ def main():
         fresh_ro_max_leader_share=args.fresh_ro_max_leader_share,
         fresh_ro_min_q_margin=args.fresh_ro_min_q_margin,
         fresh_ro_min_nodes=args.fresh_ro_min_nodes,
+        cq_pol_beta=args.cq_pol_beta,
     )
     runner.run_uci()
 
