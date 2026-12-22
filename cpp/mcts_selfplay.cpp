@@ -64,6 +64,9 @@ struct SelfPlayConfig {
   float q_blend_swing_thresh; // >0: override q_blend to q_blend_swing_val when |z_wl - soft_wl| > thresh
   float q_blend_swing_val;  // override q_blend value on large tactical swings (default 0.10)
   int gumbel_backweight;    // 1 = allocate 15%/20%/25%/40% halving budget across stages instead of uniform
+  // Phase B opt-in levers (default 1.0f / 0 -> bit-identical)
+  float gumbel_tau;         // Gumbel regularized policy temperature (default 1.0f; >1.0 softens prior)
+  int gumbel_fresh_max_n;   // 1 = count fresh visits since init_gumbel_root for halving & max_n (default 0)
 };
 
 // Exported training sample (compact fixed-size struct for zero-copy numpy view)
@@ -310,6 +313,7 @@ struct GameSlot {
   // Gumbel root state
   float gumbel_noise[MAX_LEGAL]{};
   float root_log_prior[MAX_LEGAL]{};
+  uint32_t gumbel_init_visits[MAX_LEGAL]{};
   int gumbel_cands[MAX_LEGAL]{};
   int gumbel_num_cands = 0;
   int gumbel_phase = 0;
@@ -460,6 +464,10 @@ struct Engine {
   std::vector<SpCacheEntry> nn_cache;
   uint32_t cache_gen = 1;
 
+  // Bank over-provisioning cap (0 = unlimited G)
+  int max_batch = 0;
+  int select_cursor = 0;
+
   // Stats
   SelfPlayStats stats{};
 
@@ -486,6 +494,11 @@ struct Engine {
       for (auto& e : nn_cache) e.gen = 0;
       cache_gen = 1;
     }
+  }
+
+  void set_max_batch(int max_b) {
+    max_batch = (max_b > 0) ? max_b : 0;
+    select_cursor = 0;
   }
 
   void load_fens(const char* path) {
@@ -679,7 +692,9 @@ struct Engine {
     struct Cand { int idx; float score; };
     Cand arr[MAX_LEGAL];
     for (int i = 0; i < nc; ++i) {
-      float p = std::max(g.pool[root.first_child + i].prior, 1e-7f);
+      const MNode& ch = g.pool[root.first_child + i];
+      g.gumbel_init_visits[i] = ch.visits;
+      float p = std::max(ch.prior, 1e-7f);
       float lp = std::log(p);
       g.root_log_prior[i] = lp;
       // Zero exploration noise on fast playouts (exact KataGo PCR principle!)
@@ -713,12 +728,19 @@ struct Engine {
     int m = g.gumbel_num_cands;
     if (m <= 1) return g.gumbel_cands[0];
 
+    auto fresh_v = [&](int ci) -> uint32_t {
+      uint32_t v = g.pool[root.first_child + ci].visits;
+      if (cfg.gumbel_fresh_max_n == 0) return v;
+      uint32_t iv = g.gumbel_init_visits[ci];
+      return (v > iv) ? (v - iv) : 0u;
+    };
+
     // Check if current halving phase is complete
     bool all_done = true;
     int target_v = g.gumbel_phase_visits;
     for (int i = 0; i < m; ++i) {
       int ci = g.gumbel_cands[i];
-      if ((int)g.pool[root.first_child + ci].visits < target_v) {
+      if ((int)fresh_v(ci) < target_v) {
         all_done = false;
         break;
       }
@@ -727,7 +749,7 @@ struct Engine {
       // Halve active candidates by g_a + log_p_a + sigma(Q_a)
       uint32_t max_n = 1;
       for (int i = 0; i < m; ++i) {
-        max_n = std::max(max_n, g.pool[root.first_child + g.gumbel_cands[i]].visits);
+        max_n = std::max(max_n, fresh_v(g.gumbel_cands[i]));
       }
       float parent_q = root.visits > 0 ? (root.wl_sum / root.visits) : 0.0f;
       struct Scored { int ci; float s; };
@@ -753,7 +775,7 @@ struct Engine {
     for (int k = 0; k < m; ++k) {
       int pos = (g.gumbel_cand_cursor + k) % m;
       int ci = g.gumbel_cands[pos];
-      if ((int)g.pool[root.first_child + ci].visits < g.gumbel_phase_visits) {
+      if ((int)fresh_v(ci) < g.gumbel_phase_visits) {
         g.gumbel_cand_cursor = (pos + 1) % m;
         return ci;
       }
@@ -1097,12 +1119,24 @@ struct Engine {
     if (s_norm > 0.0f) { soft_w /= s_norm; soft_d /= s_norm; soft_l /= s_norm; }
 
     // 3. Extract Policy Target (only on full searches, or fast too if p_full==1)
+    uint32_t gumbel_max_n = max_n;
+    if (cfg.mode == 1 && cfg.gumbel_fresh_max_n != 0 && g.gumbel_init) {
+      gumbel_max_n = 1;
+      for (int i = 0; i < nc; ++i) {
+        uint32_t v = n_arr[i];
+        uint32_t iv = g.gumbel_init_visits[i];
+        uint32_t fv = (v > iv) ? (v - iv) : 0u;
+        if (fv > gumbel_max_n) gumbel_max_n = fv;
+      }
+    }
+
     float pi[MAX_LEGAL]{};
     if (g.is_full) {
       if (cfg.mode == 1) {
         // Gumbel FPU-EB completedQ target (P3b from Round 4 — avoids V_mix blunder bug!)
         float max_logit = -1e9f;
         float logits[MAX_LEGAL];
+        float inv_tau = (cfg.gumbel_tau == 1.0f) ? 1.0f : (1.0f / std::max(0.1f, cfg.gumbel_tau));
         for (int i = 0; i < nc; ++i) {
           const MNode& ch = g.pool[fc + i];
           float p = std::max(ch.prior, 1e-7f);
@@ -1112,7 +1146,7 @@ struct Engine {
             float alpha = (float)n_arr[i] / ((float)n_arr[i] + 2.0f);
             q_comp = alpha * q_arr[i] + (1.0f - alpha) * fpu_root;
           }
-          logits[i] = std::log(p) + gumbel_sigma(q_comp, std::max<uint32_t>(1, max_n));
+          logits[i] = inv_tau * std::log(p) + gumbel_sigma(q_comp, std::max<uint32_t>(1, gumbel_max_n));
           if (logits[i] > max_logit) max_logit = logits[i];
         }
         float sum = 0.0f;
@@ -1191,7 +1225,7 @@ struct Engine {
         float best_sc = -1e9f;
         for (int i = 0; i < g.gumbel_num_cands; ++i) {
           int ci = g.gumbel_cands[i];
-          float sc = gn_w * g.gumbel_noise[ci] + g.root_log_prior[ci] + gumbel_sigma(q_arr[ci], std::max<uint32_t>(1, max_n));
+          float sc = gn_w * g.gumbel_noise[ci] + g.root_log_prior[ci] + gumbel_sigma(q_arr[ci], std::max<uint32_t>(1, gumbel_max_n));
           if (sc > best_sc) { best_sc = sc; best_c = ci; }
         }
         chosen_ci = best_c;
@@ -1644,10 +1678,28 @@ struct Engine {
     stats.total_evals += sum_cache_hits;
     stats.cache_hits += sum_cache_hits;
 
-    // Compact batch indices
+    // Compact batch indices (with optional rotating max_batch cap for bank over-provisioning)
+    int cap = (max_batch > 0 && max_batch < G) ? max_batch : G;
     int B = 0;
-    for (int i = 0; i < G; ++i) {
-      if (needs[i]) out_game_ids[B++] = i;
+    if (cap < G) {
+      int start = select_cursor % G;
+      int last_pos = start;
+      for (int off = 0; off < G; ++off) {
+        int idx = (start + off) % G;
+        if (needs[idx]) {
+          if (B < cap) {
+            out_game_ids[B++] = idx;
+            last_pos = idx;
+          } else {
+            games[idx].waiting_nn = false;
+          }
+        }
+      }
+      select_cursor = (B > 0) ? ((last_pos + 1) % G) : ((start + cap) % G);
+    } else {
+      for (int i = 0; i < G; ++i) {
+        if (needs[i]) out_game_ids[B++] = i;
+      }
     }
 
     // Parallel pack into contiguous batch arrays
@@ -1668,10 +1720,10 @@ struct Engine {
       for (int k = nm; k < MAX_LEGAL; ++k) dst[k] = pad_v;
     }
     // Pad short batch tail directly in C++ so fixed-shape CUDA Graph never reads OOB legal indices
-    if (B > 0 && B < G) {
+    if (B > 0 && B < cap) {
       std::memset(out_legal_idx + (size_t)B * MAX_LEGAL, 0,
-                  (size_t)(G - B) * MAX_LEGAL * sizeof(uint16_t));
-      for (int b = B; b < G; ++b) out_legal_cnt[b] = 1;
+                  (size_t)(cap - B) * MAX_LEGAL * sizeof(uint16_t));
+      for (int b = B; b < cap; ++b) out_legal_cnt[b] = 1;
     }
     return B;
   }
@@ -1910,6 +1962,10 @@ void sp_clear_cache(void* h) {
 
 void sp_set_reeval(void* h, float fork_p, float reeval_frac, int reeval_sims, float reeval_q_blend, float alt_fork_p) {
   static_cast<Engine*>(h)->set_reeval(fork_p, reeval_frac, reeval_sims, reeval_q_blend, alt_fork_p);
+}
+
+void sp_set_max_batch(void* h, int max_b) {
+  static_cast<Engine*>(h)->set_max_batch(max_b);
 }
 
 } // extern "C"

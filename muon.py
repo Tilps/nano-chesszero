@@ -34,18 +34,21 @@ class MuonAdamW:
         weight_decay_val: float = 0.0,
         ns_steps: int = 5,
         cautious_wd: bool = False,
+        val_fc_muon: bool = False,
     ):
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
         adam_val_decay: List[torch.nn.Parameter] = []
         adam_nodecay: List[torch.nn.Parameter] = []
 
+        head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "val_proj", "policy_head", "tac_head")
+        if not val_fc_muon:
+            head_keys = head_keys + ("val_fc",)
+
         for name, p in model.named_parameters():
             if not p.requires_grad:
                 continue
-            is_head_or_embed = any(
-                k in name for k in ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "val_fc", "val_proj", "policy_head", "tac_head")
-            )
+            is_head_or_embed = any(k in name for k in head_keys)
             if (p.ndim == 2 or p.ndim == 4) and not is_head_or_embed and min(p.shape[0], p.numel() // p.shape[0]) >= 16:
                 muon_params.append(p)
             elif p.ndim >= 2 and "norm" not in name and "bias" not in name:

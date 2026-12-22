@@ -78,6 +78,8 @@ class SelfPlayConfig(ctypes.Structure):
         ("q_blend_swing_thresh", ctypes.c_float),
         ("q_blend_swing_val", ctypes.c_float),
         ("gumbel_backweight", ctypes.c_int),
+        ("gumbel_tau", ctypes.c_float),
+        ("gumbel_fresh_max_n", ctypes.c_int),
     ]
 
 
@@ -180,6 +182,7 @@ def load_lib() -> ctypes.CDLL:
     lib.sp_set_reeval.argtypes = [
         ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float
     ]
+    lib.sp_set_max_batch.argtypes = [ctypes.c_void_p, ctypes.c_int]
     return lib
 
 
@@ -540,6 +543,54 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 6, args.td_lambda)
 
+    if args.schedule == "v14_2h":
+        # High-volume 2-hour schedule keeping strong game turnaround (N: 16->24->32->48->64->80->96, p_mid=0 after 0.10)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.03:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.10:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.30:
+            return (0.04, 0.00, 0.74, 0.22, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.55:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.82:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.92:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 80, 80, args.p_full, 5, args.td_lambda)
+        else:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 96, 96, args.p_full, 5, args.td_lambda)
+
+    if args.schedule == "v7_nomid":
+        # Exact v7 with p_mid=0.00 for frac >= 0.15 (weight shifted to p_open, keeping p_end=0.04-0.05)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.00, 0.70, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.72:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+
+    if args.schedule == "v7_n96":
+        # Clean p_mid=0.00 after 0.15 with N: 16->24->32->48->80->96
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.42:
+            return (0.05, 0.00, 0.70, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.68:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.85:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.35, 80, 80, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+
     if args.schedule == "v7":
         # High-volume fresh-game schedule (N: 16 -> 24 -> 32 -> 48 -> 64 -> ~50% more unique games/hr!)
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -816,6 +867,8 @@ def main():
     ap.add_argument("--cd-start", type=float, default=0.0, help="Cosine LR cooldown start fraction (0=auto: 0.78 for v6 else 0.75)")
     ap.add_argument("--mode", type=int, default=1, help="0=PUCT+PCR, 1=Gumbel")
     ap.add_argument("--num-games", type=int, default=1536, help="Total concurrent games across 2 ping-pong banks")
+    ap.add_argument("--sp-infer-batch", type=int, default=0, help="Max self-play inference batch per bank (0=G_bank; <G_bank enables bank over-provisioning)")
+    ap.add_argument("--sp-interleave", action="store_true", help="Interleave 4 self-play half-waves per burst and skip per-burst CUDA sync (default OFF)")
     ap.add_argument("--threads", type=int, default=24)
     ap.add_argument("--n-fast", type=int, default=24)
     ap.add_argument("--n-full", type=int, default=24)
@@ -824,6 +877,8 @@ def main():
     ap.add_argument("--gumbel-c-visit", type=float, default=50.0, help="Gumbel c_visit constant")
     ap.add_argument("--gumbel-c-scale", type=float, default=0.50, help="Gumbel sigma scale (0.5 matches Danihelka [0,1] for q in [-1,1])")
     ap.add_argument("--gumbel-backweight", action="store_true", help="Allocate 15%/20%/25%/40% halving budget across Gumbel stages")
+    ap.add_argument("--gumbel-tau", type=float, default=1.0, help="Gumbel regularized policy temperature (default 1.0=exact)")
+    ap.add_argument("--gumbel-fresh-max-n", action="store_true", help="Count fresh root visits since init_gumbel_root for halving & max_n (default OFF)")
     ap.add_argument("--deblunder-visit-gate", action="store_true", help="Compute ApplyDeblunder best_q only over children with n >= max(3, max_n/4) or best_n_ci")
     ap.add_argument("--soft-min-n", type=int, default=1, help="Min child visits to include in soft_wdl softmax (fallback to all visited if none qualify)")
     ap.add_argument("--soft-beta", type=float, default=3.0, help="Post-hoc SoftTarget softmax temperature beta")
@@ -856,6 +911,7 @@ def main():
     ap.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
     ap.add_argument("--lr-muon", type=float, default=0.015)
     ap.add_argument("--wd-muon", type=float, default=0.004, help="Decoupled weight decay on Muon trunk matrices (prevents weight explosion without over-regularizing)")
+    ap.add_argument("--val-fc-muon", action="store_true", help="Optimize val_fc.weight with Muon instead of AdamW (default OFF)")
     ap.add_argument("--cwd", action="store_true", help="Enable Cautious Weight Decay in MuonAdamW (default OFF)")
     ap.add_argument("--muon-mom-warmup", type=int, default=0, help="Warm Muon momentum 0.85->0.95 over N steps from start & post-growth (0=OFF)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
@@ -863,11 +919,12 @@ def main():
     ap.add_argument("--val-wd", type=float, default=0.0, help="Decoupled AdamW weight decay specifically for val_proj/val_fc (0.0=use --wd-adam)")
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--ema-decay-cd", type=float, default=0.0, help="EMA decay during cooldown (0.0=keep --ema-decay; >0 ramps SWA decay during cooldown)")
+    ap.add_argument("--tail-swa-frac", type=float, default=0.0, help="If >0 (e.g. 0.88), reset EMA once at this frac and compute exact arithmetic mean over final tail")
     ap.add_argument("--no-swa-reset", action="store_true")
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
@@ -982,6 +1039,7 @@ def main():
                 weight_decay_muon=args.wd_muon,
                 weight_decay_val=args.val_wd,
                 cautious_wd=args.cwd,
+                val_fc_muon=args.val_fc_muon,
             )
         else:
             if args.val_wd > 0.0:
@@ -1062,6 +1120,7 @@ def main():
     # 2. Init 2-Bank Ping-Pong C++ Self-Play Engines
     lib = load_lib()
     G_bank = max(64, args.num_games // 2)
+    B_graph = min(G_bank, args.sp_infer_batch) if args.sp_infer_batch > 0 else G_bank
     engs = []
     init_frac = min(1.0, max(0.0, args.resume_start_frac))
     cur_stage = get_curriculum_stage(init_frac, args)
@@ -1103,8 +1162,12 @@ def main():
             q_blend_swing_thresh=args.q_blend_swing_thresh,
             q_blend_swing_val=args.q_blend_swing_val,
             gumbel_backweight=1 if args.gumbel_backweight else 0,
+            gumbel_tau=args.gumbel_tau,
+            gumbel_fresh_max_n=1 if args.gumbel_fresh_max_n else 0,
         )
         e = lib.sp_create(G_bank, ctypes.byref(sp_cfg))
+        if args.sp_infer_batch > 0:
+            lib.sp_set_max_batch(e, B_graph)
         if args.fens and Path(args.fens).exists():
             counts = (ctypes.c_int * 3)()
             lib.sp_load_fens(e, args.fens.encode(), counts)
@@ -1117,16 +1180,16 @@ def main():
     # 3. Pre-allocate 2-slot ping-pong pinned host & GPU wave buffers + dedicated CUDA stream
     sp_stream = torch.cuda.Stream()
     sp_events = [torch.cuda.Event(), torch.cuda.Event()]
-    h_boards = [torch.empty((G_bank, PACKED_BYTES), dtype=torch.uint8, pin_memory=True) for _ in range(2)]
-    h_legal_idx = [torch.empty((G_bank, MAX_LEGAL), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
-    h_legal_cnt = [torch.empty((G_bank,), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
-    h_game_ids = [torch.empty((G_bank,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
-    h_legal_probs = [torch.empty((G_bank, MAX_LEGAL), dtype=torch.float32, pin_memory=True) for _ in range(2)]
-    h_wdl = [torch.empty((G_bank, 3), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+    h_boards = [torch.empty((B_graph, PACKED_BYTES), dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+    h_legal_idx = [torch.empty((B_graph, MAX_LEGAL), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+    h_legal_cnt = [torch.empty((B_graph,), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+    h_game_ids = [torch.empty((B_graph,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
+    h_legal_probs = [torch.empty((B_graph, MAX_LEGAL), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+    h_wdl = [torch.empty((B_graph, 3), dtype=torch.float32, pin_memory=True) for _ in range(2)]
 
-    d_boards = [torch.empty((G_bank, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
-    d_legal_idx = [torch.empty((G_bank, MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
-    d_legal_cnt = [torch.empty((G_bank,), dtype=torch.uint16, device="cuda") for _ in range(2)]
+    d_boards = [torch.empty((B_graph, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
+    d_legal_idx = [torch.empty((B_graph, MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
+    d_legal_cnt = [torch.empty((B_graph,), dtype=torch.uint16, device="cuda") for _ in range(2)]
 
     pop_buf = np.empty(65536, dtype=SAMPLE_DTYPE)
     replay = GpuReplayBuffer(
@@ -1197,7 +1260,9 @@ def main():
     last_save_t = t_start
     last_sync_step = 0
     swa_reset_done = args.no_swa_reset
+    tail_swa_reset_done = False
     swa_cd_steps = 0
+    tr_timing_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
     inflight_slot = -1
     inflight_B = 0
     next_slot = 0
@@ -1335,9 +1400,10 @@ def main():
                     flush=True,
                 )
 
-            # ---- A. Persistent 2-Bank Ping-Pong Async Self-Play Burst (16 half-waves, no unnecessary drain/re-prime) ----
+            # ---- A. Persistent 2-Bank Ping-Pong Async Self-Play Burst (4 half-waves if --sp-interleave else 16) ----
             t0 = time.perf_counter()
-            for _ in range(16):
+            n_half_waves = 4 if args.sp_interleave else 16
+            for _ in range(n_half_waves):
                 cur_slot = next_slot
                 next_slot ^= 1
                 # CPU selects leaves for cur_slot WHILE GPU evaluates inflight_slot!
@@ -1386,6 +1452,10 @@ def main():
             cur_reuse = args.sample_reuse_late if (args.sample_reuse_late > 0.0 and frac >= args.reuse_late_frac) else args.sample_reuse
             if replay.size >= 4096 and pending_new_samples * cur_reuse >= args.batch_size:
                 t1 = time.perf_counter()
+                if args.sp_interleave:
+                    ev_tr_s = torch.cuda.Event(enable_timing=True)
+                    ev_tr_e = torch.cuda.Event(enable_timing=True)
+                    ev_tr_s.record()
                 n_steps = min(48, int((pending_new_samples * cur_reuse) // args.batch_size))
                 pending_new_samples -= (n_steps * args.batch_size) / cur_reuse
 
@@ -1438,45 +1508,84 @@ def main():
 
                     grad_steps += 1
                     steps_since_reset += 1
-                    if not swa_reset_done and frac >= cd_start:
-                        sync_weights(ema_model, model)
-                        swa_reset_done = True
-                        swa_cd_steps = 0
-                        print(f"[SWA] Reset EMA to live model at cd_start={cd_start:.2f} (t={elapsed:.1f}s, step={grad_steps})", flush=True)
-                    if frac >= cd_start and args.ema_decay_cd > 0.0:
-                        swa_cd_steps += 1
-                        if args.no_swa_reset:
-                            eff_ema_decay = args.ema_decay_cd
+                    if args.tail_swa_frac > 0.0:
+                        if not tail_swa_reset_done and frac >= args.tail_swa_frac:
+                            sync_weights(ema_model, model)
+                            tail_swa_reset_done = True
+                            swa_cd_steps = 0
+                            print(f"[TAIL-SWA] Reset EMA to live model at tail_swa_frac={args.tail_swa_frac:.2f} (t={elapsed:.1f}s, step={grad_steps})", flush=True)
+                        elif tail_swa_reset_done:
+                            swa_cd_steps += 1
+                            eff_ema_decay = swa_cd_steps / (swa_cd_steps + 1.0)
+                            ema_updater.update(eff_ema_decay)
                         else:
-                            eff_ema_decay = min(args.ema_decay_cd, swa_cd_steps / (swa_cd_steps + 1.0))
+                            ema_updater.update(args.ema_decay)
                     else:
-                        eff_ema_decay = args.ema_decay
-                    ema_updater.update(eff_ema_decay)
+                        if not swa_reset_done and frac >= cd_start:
+                            sync_weights(ema_model, model)
+                            swa_reset_done = True
+                            swa_cd_steps = 0
+                            print(f"[SWA] Reset EMA to live model at cd_start={cd_start:.2f} (t={elapsed:.1f}s, step={grad_steps})", flush=True)
+                        if frac >= cd_start and args.ema_decay_cd > 0.0:
+                            swa_cd_steps += 1
+                            if args.no_swa_reset:
+                                eff_ema_decay = args.ema_decay_cd
+                            else:
+                                eff_ema_decay = min(args.ema_decay_cd, swa_cd_steps / (swa_cd_steps + 1.0))
+                        else:
+                            eff_ema_decay = args.ema_decay
+                        ema_updater.update(eff_ema_decay)
 
                     loss_acc_gpu += lvec
                     loss_cnt += 1
+
+                if args.sp_interleave:
+                    ev_tr_e.record()
+                    tr_timing_events.append((ev_tr_s, ev_tr_e))
 
                 sync_every = max(8, 16384 // args.batch_size)
                 if grad_steps - last_sync_step >= sync_every:
                     # Drain in-flight self-play bank cleanly BEFORE overwriting infer_model weights & clearing cache!
                     drain_sp_pipeline()
-                    tsy0 = time.perf_counter()
+                    if args.sp_interleave:
+                        ev_sy_s = torch.cuda.Event(enable_timing=True)
+                        ev_sy_e = torch.cuda.Event(enable_timing=True)
+                        ev_sy_s.record()
+                    else:
+                        tsy0 = time.perf_counter()
                     if args.fp8_infer:
                         sync_weights_fp8(infer_model, model)
                     elif infer_syncer is not None:
                         infer_syncer.sync()
                     else:
                         sync_weights(infer_model, model)
+                    if args.sp_interleave:
+                        ev_sy_e.record()
+                        torch.cuda.synchronize()
                     for e in engs:
                         lib.sp_clear_cache(e)
                     last_sync_step = grad_steps
-                    t_sync_acc += time.perf_counter() - tsy0
-                torch.cuda.synchronize()
-                t_tr_acc += time.perf_counter() - t1
+                    if args.sp_interleave:
+                        dt_sync = ev_sy_s.elapsed_time(ev_sy_e) * 1e-3
+                        t_sync_acc += dt_sync
+                        t_tr_acc += dt_sync
+                        for es, ee in tr_timing_events:
+                            t_tr_acc += es.elapsed_time(ee) * 1e-3
+                        tr_timing_events.clear()
+                    else:
+                        t_sync_acc += time.perf_counter() - tsy0
+                if not args.sp_interleave:
+                    torch.cuda.synchronize()
+                    t_tr_acc += time.perf_counter() - t1
 
             # ---- C. Periodic telemetry (every 30s) & checkpoints ----
             now = time.perf_counter()
             if now - last_log_t >= 30.0:
+                if tr_timing_events:
+                    torch.cuda.synchronize()
+                    for es, ee in tr_timing_events:
+                        t_tr_acc += es.elapsed_time(ee) * 1e-3
+                    tr_timing_events.clear()
                 st = get_combined_stats()
                 el = now - t_start
                 dt = max(1e-3, now - last_log_t)
