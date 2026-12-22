@@ -839,6 +839,16 @@ def compute_loss(
     ])
 
 
+def compute_cooldown_lr_scale(frac: float, cd_start: float, lr_sched: str = "cosine") -> float:
+    """WSD cooldown LR multiplier after cd_start: cosine or 1 - sqrt (Hagele et al., NeurIPS 2024)."""
+    if frac < cd_start:
+        return 1.0
+    cd = min(1.0, max(0.0, (frac - cd_start) / max(1e-6, 1.0 - cd_start)))
+    if lr_sched == "sqrt":
+        return 0.05 + 0.95 * (1.0 - math.sqrt(cd))
+    return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * cd))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run-dir", type=str, required=True)
@@ -854,6 +864,9 @@ def main():
     ap.add_argument("--hl-gauss", action="store_true", help="Train 31-bin HL-Gauss categorical value aux head (0ms eval cost, default OFF)")
     ap.add_argument("--hl-gauss-weight", type=float, default=0.40, help="Loss weight for 31-bin HL-Gauss value aux head")
     ap.add_argument("--global-stem", action="store_true", help="Enable Lc0 BT3/BT4 global-context board embedding stem (default OFF)")
+    ap.add_argument("--x0-skips", action="store_true", help="Enable modded-nanogpt x0/U-Net conv skips + ResFormer value residual (default OFF)")
+    ap.add_argument("--relu2-ffn", action="store_true", help="Replace SwiGLU with iso-parameter ReLU^2 MLP in ChessAttnBlock (default OFF)")
+    ap.add_argument("--pol-softcap", type=float, default=0.0, help="Policy logit softcap (0.0=OFF, e.g. 15.0)")
     ap.add_argument("--play-noise", type=float, default=1.0, help="Gumbel play-noise weight after temp_plies (1.0=standard, 0.2=clean GM play)")
     ap.add_argument("--fp16-infer", action="store_true", help="Use FP16 for self-play inference shadow model")
     ap.add_argument("--fp8-infer", action="store_true", help="Use Blackwell FP8 (torch._scaled_mm) for self-play inference Linear layers")
@@ -865,6 +878,7 @@ def main():
     ap.add_argument("--grow-init-std", type=float, default=0.02, help="Init std for newly added Net2WiderNet channels")
     ap.add_argument("--grad-clip", type=float, default=2.0, help="Max global grad norm")
     ap.add_argument("--cd-start", type=float, default=0.0, help="Cosine LR cooldown start fraction (0=auto: 0.78 for v6 else 0.75)")
+    ap.add_argument("--lr-sched", type=str, default="cosine", choices=["cosine", "sqrt"], help="WSD cooldown schedule after cd_start (default: cosine)")
     ap.add_argument("--mode", type=int, default=1, help="0=PUCT+PCR, 1=Gumbel")
     ap.add_argument("--num-games", type=int, default=1536, help="Total concurrent games across 2 ping-pong banks")
     ap.add_argument("--sp-infer-batch", type=int, default=0, help="Max self-play inference batch per bank (0=G_bank; <G_bank enables bank over-provisioning)")
@@ -913,6 +927,7 @@ def main():
     ap.add_argument("--wd-muon", type=float, default=0.004, help="Decoupled weight decay on Muon trunk matrices (prevents weight explosion without over-regularizing)")
     ap.add_argument("--val-fc-muon", action="store_true", help="Optimize val_fc.weight with Muon instead of AdamW (default OFF)")
     ap.add_argument("--cwd", action="store_true", help="Enable Cautious Weight Decay in MuonAdamW (default OFF)")
+    ap.add_argument("--polar-express", action="store_true", help="Use 5-step Polar Express minimax orthogonalization in MuonAdamW (default OFF)")
     ap.add_argument("--muon-mom-warmup", type=int, default=0, help="Warm Muon momentum 0.85->0.95 over N steps from start & post-growth (0=OFF)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--wd-adam", type=float, default=1e-4, help="Decoupled weight decay for AdamW parameter groups")
@@ -952,13 +967,27 @@ def main():
         if ckpt_gstem and not args.global_stem:
             print("[RESUME] Adopting checkpoint global_stem=True", flush=True)
             args.global_stem = True
+        ckpt_x0 = bool(resume_ckpt.get("x0_skips", ckpt_args.get("x0_skips", False)))
+        if ckpt_x0 and not args.x0_skips:
+            print("[RESUME] Adopting checkpoint x0_skips=True", flush=True)
+            args.x0_skips = True
+        ckpt_relu2 = bool(resume_ckpt.get("relu2_ffn", ckpt_args.get("relu2_ffn", False)))
+        if ckpt_relu2 and not args.relu2_ffn:
+            print("[RESUME] Adopting checkpoint relu2_ffn=True", flush=True)
+            args.relu2_ffn = True
+        ckpt_softcap = float(resume_ckpt.get("pol_softcap", ckpt_args.get("pol_softcap", 0.0)))
+        if ckpt_softcap > 0.0 and args.pol_softcap == 0.0:
+            print(f"[RESUME] Adopting checkpoint pol_softcap={ckpt_softcap}", flush=True)
+            args.pol_softcap = ckpt_softcap
     (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
 
     is_nhwc = args.arch.startswith("hybrid")
     model = build_model(args.arch, in_c=args.in_c, use_tac_aux=args.tac_aux, use_opp_aux=args.opp_aux,
                         use_err_head=args.err_head, use_st_val=args.st_val_aux,
                         use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
-                        use_hl_gauss=args.hl_gauss, global_stem=args.global_stem).cuda()
+                        use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
+                        x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn,
+                        pol_softcap=args.pol_softcap).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
     ema_model = copy.deepcopy(model).eval()
@@ -1040,6 +1069,7 @@ def main():
                 weight_decay_val=args.val_wd,
                 cautious_wd=args.cwd,
                 val_fc_muon=args.val_fc_muon,
+                polar_express=args.polar_express,
             )
         else:
             if args.val_wd > 0.0:
@@ -1369,6 +1399,7 @@ def main():
                     use_err_head=args.err_head, use_st_val=args.st_val_aux,
                     use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
                     use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
+                    x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -1462,11 +1493,7 @@ def main():
                 model.train()
                 cd_start = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
                 for _ in range(n_steps):
-                    if frac < cd_start:
-                        base_lr_s = 1.0
-                    else:
-                        cd = min(1.0, (frac - cd_start) / max(1e-6, 1.0 - cd_start))
-                        base_lr_s = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * cd))
+                    base_lr_s = compute_cooldown_lr_scale(frac, cd_start, args.lr_sched)
                     lr_s = base_lr_s * ((grad_steps + 1) / 200.0) if grad_steps < 200 else base_lr_s
                     if grad_steps - grow_step_start < 250:
                         g_warm = 0.15 + 0.85 * ((grad_steps - grow_step_start + 1) / 250.0)
@@ -1688,7 +1715,9 @@ def main():
             if args.save_every > 0 and (now - last_save_t >= args.save_every):
                 mins = int(round((now - t_start) / 60.0))
                 torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
-                            "global_stem": bool(args.global_stem), "args": vars(args)},
+                            "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips),
+                            "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
+                            "args": vars(args)},
                            run_dir / f"ckpt_{mins:02d}m.pt")
                 print(f"[CKPT] saved ckpt_{mins:02d}m.pt at t={now-t_start:.1f}s", flush=True)
                 last_save_t = now
@@ -1698,7 +1727,9 @@ def main():
         calibrate_bn(ema_model, replay, unpacker, is_nhwc, batches=32, batch_size=1024)
         st = get_combined_stats()
         torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
-                    "global_stem": bool(args.global_stem), "args": vars(args)},
+                    "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips),
+                    "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
+                    "args": vars(args)},
                    run_dir / "final.pt")
         if args.in_c == 34 and not args.tac_aux:
             try:

@@ -215,12 +215,14 @@ class ConvNeXtSEResBlock(nn.Module):
 
 
 class ChessAttnBlock(nn.Module):
-    """Global 64-square attention with learned relative geometry bias, optional factored Smolgen, QK-Norm, SwiGLU."""
-    def __init__(self, d: int, heads: int, ffn: int, zero_init: bool = True, smol_r: int = 0):
+    """Global 64-square attention with learned relative geometry bias, optional factored Smolgen, QK-Norm, SwiGLU/ReLU²."""
+    def __init__(self, d: int, heads: int, ffn: int, zero_init: bool = True, smol_r: int = 0,
+                 relu2_ffn: bool = False):
         super().__init__()
         self.heads = heads
         self.hd = d // heads
         self.smol_r = smol_r
+        self.relu2_ffn = relu2_ffn
         self.norm1 = RMSNorm(d)
         self.qkv = nn.Linear(d, 3 * d, bias=False)
         self.q_norm = RMSNorm(self.hd)
@@ -238,13 +240,27 @@ class ChessAttnBlock(nn.Module):
             nn.init.zeros_(self.smol_v.weight)
 
         self.norm2 = RMSNorm(d)
-        self.w12 = nn.Linear(d, 2 * ffn, bias=False)
-        self.w3 = nn.Linear(ffn, d, bias=False)
-        if zero_init:
-            nn.init.zeros_(self.o_proj.weight)
-            nn.init.zeros_(self.w3.weight)
+        if relu2_ffn:
+            ffn_r2 = (3 * ffn) // 2
+            self.w1 = nn.Linear(d, ffn_r2, bias=False)
+            self.w2 = nn.Linear(ffn_r2, d, bias=False)
+            if zero_init:
+                nn.init.zeros_(self.o_proj.weight)
+                nn.init.zeros_(self.w2.weight)
+        else:
+            self.w12 = nn.Linear(d, 2 * ffn, bias=False)
+            self.w3 = nn.Linear(ffn, d, bias=False)
+            if zero_init:
+                nn.init.zeros_(self.o_proj.weight)
+                nn.init.zeros_(self.w3.weight)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        v0: torch.Tensor | None = None,
+        val_res_lambda: torch.Tensor | None = None,
+        return_v: bool = False,
+    ):
         B = x.shape[0]
         h = self.norm1(x)
         qkv = self.qkv(h).view(B, 64, 3, self.heads, self.hd)
@@ -252,6 +268,10 @@ class ChessAttnBlock(nn.Module):
         q = self.q_norm(q).transpose(1, 2)
         k = self.k_norm(k).transpose(1, 2)
         v = v.transpose(1, 2)
+        v_raw = v
+        if v0 is not None and val_res_lambda is not None:
+            lam = val_res_lambda.to(v.dtype)
+            v = (1.0 - lam) * v + lam * v0
         bias = self.rel_bias.unsqueeze(0)
         if self.smol_r > 0:
             s = F.silu(self.smol_fc1(self.smol_c(h).reshape(B, -1)))
@@ -261,17 +281,23 @@ class ChessAttnBlock(nn.Module):
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = x + self.o_proj(out.transpose(1, 2).reshape(B, 64, -1))
 
-        u, g = self.w12(self.norm2(x)).chunk(2, dim=-1)
-        x = x + self.w3(F.silu(g) * u)
+        if self.relu2_ffn:
+            x = x + self.w2(F.relu(self.w1(self.norm2(x))).square())
+        else:
+            u, g = self.w12(self.norm2(x)).chunk(2, dim=-1)
+            x = x + self.w3(F.silu(g) * u)
+        if return_v:
+            return x, v_raw
         return x
 
 
 class Lc0AttentionPolicyHead(nn.Module):
     """Exact Lc0 1858-move bilinear attention policy head with dedicated Q/R/B promo offsets."""
-    def __init__(self, d: int, pd: int = 48, pol_adapter: bool = False):
+    def __init__(self, d: int, pd: int = 48, pol_adapter: bool = False, pol_softcap: float = 0.0):
         super().__init__()
         self.pd = pd
         self.pol_adapter = pol_adapter
+        self.pol_softcap = float(pol_softcap)
         if pol_adapter:
             self.pol_ad1 = nn.Linear(d, d // 2)
             self.pol_ad2 = nn.Linear(d // 2, d)
@@ -316,6 +342,8 @@ class Lc0AttentionPolicyHead(nn.Module):
         out = torch.cat([base[:, :1792], base[:, 1792:] + p_delta], dim=1)
         if self.pol_adapter:
             out = out + self.pol_bias
+        if self.pol_softcap > 0.0:
+            out = self.pol_softcap * torch.tanh(out / self.pol_softcap)
         return out
 
 
@@ -350,6 +378,9 @@ class HybridConvAttnNet(nn.Module):
         attn_val_head: bool = False,
         pol_adapter: bool = False,
         zero_se_bias: bool = False,
+        x0_skips: bool = False,
+        relu2_ffn: bool = False,
+        pol_softcap: float = 0.0,
     ):
         super().__init__()
         self.in_c = in_c
@@ -365,6 +396,9 @@ class HybridConvAttnNet(nn.Module):
         self.global_stem = global_stem
         self.attn_val_head = attn_val_head
         self.pol_adapter = pol_adapter
+        self.x0_skips = x0_skips
+        self.relu2_ffn = relu2_ffn
+        self.pol_softcap = float(pol_softcap)
         self.stem = nn.Sequential(
             nn.Conv2d(in_c, self.c_conv, 3, padding=1, bias=False),
             nn.BatchNorm2d(self.c_conv),
@@ -386,11 +420,19 @@ class HybridConvAttnNet(nn.Module):
             self.convs = nn.ModuleList([GlobalPoolSEResBlock(self.c_conv, zero_se_bias=zero_se_bias) for _ in range(n_conv)])
         self.conv_to_attn = nn.Linear(self.c_conv, self.c, bias=False) if self.c_conv != self.c else None
         self.pos_emb = nn.Parameter(torch.randn(1, 64, c) * 0.02)
-        self.attns = nn.ModuleList([ChessAttnBlock(c, heads, ffn, smol_r=smol_r) for _ in range(n_attn)])
+        self.attns = nn.ModuleList([ChessAttnBlock(c, heads, ffn, smol_r=smol_r, relu2_ffn=relu2_ffn) for _ in range(n_attn)])
+        if x0_skips:
+            if n_conv > 0:
+                self.conv_alpha = nn.Parameter(torch.ones(n_conv))
+                self.conv_beta = nn.Parameter(torch.zeros(n_conv))
+            if n_conv // 2 > 0:
+                self.unet_gamma = nn.Parameter(torch.zeros(n_conv // 2))
+            if n_attn >= 2:
+                self.val_res_lambda = nn.Parameter(torch.zeros(n_attn - 1))
         self.norm_f = RMSNorm(c)
 
         # Main heads
-        self.policy_head = Lc0AttentionPolicyHead(c, pol_d, pol_adapter=pol_adapter)
+        self.policy_head = Lc0AttentionPolicyHead(c, pol_d, pol_adapter=pol_adapter, pol_softcap=pol_softcap)
         if attn_val_head:
             # Compact Attention-Pooled Focal Value Head (~127k params @ C=160 vs 399k flat head)
             self.val_k = 4
@@ -443,6 +485,34 @@ class HybridConvAttnNet(nn.Module):
         if self.global_stem:
             g = self.gstem_fc2(F.silu(self.gstem_fc1(x[:, :12].flatten(1))))
             h = h + g.unsqueeze(-1).unsqueeze(-1)
+        if self.x0_skips:
+            h0 = h
+            n_conv = len(self.convs)
+            n_half = n_conv // 2
+            dec_start = n_conv - n_half
+            h_enc = []
+            for i, blk in enumerate(self.convs):
+                h = self.conv_alpha[i].to(h.dtype) * h + self.conv_beta[i].to(h.dtype) * h0
+                if n_half > 0 and i >= dec_start:
+                    k = i - dec_start
+                    h = h + self.unet_gamma[k].to(h.dtype) * h_enc[n_half - 1 - k]
+                h = blk(h)
+                if i < n_half:
+                    h_enc.append(h)
+            t = h.flatten(2).transpose(1, 2)  # [B, 64, C_conv]
+            if self.conv_to_attn is not None:
+                t = self.conv_to_attn(t)      # [B, 64, C]
+            t = t + self.pos_emb              # [B, 64, C]
+            v0 = None
+            n_attn = len(self.attns)
+            for i, ab in enumerate(self.attns):
+                if i == 0 and n_attn >= 2:
+                    t, v0 = ab(t, return_v=True)
+                elif i >= 1 and v0 is not None:
+                    t = ab(t, v0=v0, val_res_lambda=self.val_res_lambda[i - 1])
+                else:
+                    t = ab(t)
+            return self.norm_f(t)
         for blk in self.convs:
             h = blk(h)
         t = h.flatten(2).transpose(1, 2)  # [B, 64, C_conv]
@@ -627,22 +697,26 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
                 use_opp_aux: bool = False, use_err_head: bool = False, use_st_val: bool = False,
                 use_fut2_aux: bool = False, use_tac2_aux: bool = False,
                 use_hl_gauss: bool = False, global_stem: bool = False,
-                attn_val_head: bool = False, pol_adapter: bool = False) -> nn.Module:
+                attn_val_head: bool = False, pol_adapter: bool = False,
+                x0_skips: bool = False, relu2_ffn: bool = False, pol_softcap: float = 0.0) -> nn.Module:
     kw = dict(in_c=in_c, use_tac_aux=use_tac_aux, use_opp_aux=use_opp_aux,
               use_err_head=use_err_head, use_st_val=use_st_val,
               use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
               use_hl_gauss=use_hl_gauss, global_stem=global_stem,
-              attn_val_head=attn_val_head, pol_adapter=pol_adapter)
+              attn_val_head=attn_val_head, pol_adapter=pol_adapter,
+              x0_skips=x0_skips, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap)
     kw_v2 = dict(in_c=in_c, use_tac_aux=use_tac_aux, use_opp_aux=use_opp_aux,
                  use_err_head=use_err_head, use_st_val=use_st_val,
                  use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
                  use_hl_gauss=use_hl_gauss, global_stem=global_stem,
-                 attn_val_head=True, pol_adapter=True, zero_se_bias=True)
+                 attn_val_head=True, pol_adapter=True, zero_se_bias=True,
+                 x0_skips=x0_skips, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap)
     kw_val = dict(in_c=in_c, use_tac_aux=use_tac_aux, use_opp_aux=use_opp_aux,
                   use_err_head=use_err_head, use_st_val=use_st_val,
                   use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
                   use_hl_gauss=use_hl_gauss, global_stem=global_stem,
-                  attn_val_head=True, pol_adapter=False, zero_se_bias=True)
+                  attn_val_head=True, pol_adapter=False, zero_se_bias=True,
+                  x0_skips=x0_skips, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap)
     if arch == "hybrid_6c2a_128":
         return HybridConvAttnNet(c=128, n_conv=6, n_attn=2, heads=4, ffn=256, pol_d=48, **kw)
     if arch == "hybrid_6c128_2a160":
@@ -651,12 +725,16 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=6, n_attn=2, heads=5, ffn=320, pol_d=64, val_proj_d=16, val_fc_d=128, **kw)
     if arch == "hybrid_5c128_2a160":
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=5, n_attn=2, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_4c128_2a160":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=4, n_attn=2, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_6c112_2a160":
         return HybridConvAttnNet(c=160, c_conv=112, n_conv=6, n_attn=2, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_6c128_3a160":
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=6, n_attn=3, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_6c128_2a192":
         return HybridConvAttnNet(c=192, c_conv=128, n_conv=6, n_attn=2, heads=6, ffn=384, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_5c128_2a192":
+        return HybridConvAttnNet(c=192, c_conv=128, n_conv=5, n_attn=2, heads=6, ffn=384, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_6c2a_128_v2":
         return HybridConvAttnNet(c=128, n_conv=6, n_attn=2, heads=4, ffn=256, pol_d=48, **kw_v2)
     if arch == "hybrid_6c2a_160_v2":

@@ -78,10 +78,18 @@ def load_model_from_ckpt(ckpt_path: str, use_ema: bool = True):
         use_tac2 = bool(args.get("tac2_aux", False)) or any("tac2_head" in k for k in state.keys())
         use_hl = bool(args.get("hl_gauss", False)) or any("hl_val_head" in k for k in state.keys())
         use_gstem = bool(ckpt.get("global_stem", args.get("global_stem", False))) or any("gstem_fc1" in k for k in state.keys())
+        use_x0 = bool(ckpt.get("x0_skips", args.get("x0_skips", False))) or any(
+            k in ("conv_alpha", "conv_beta", "unet_gamma", "val_res_lambda") for k in state.keys()
+        )
+        use_relu2 = bool(ckpt.get("relu2_ffn", args.get("relu2_ffn", False))) or any(
+            k.startswith("attns.") and k.endswith(".w1.weight") for k in state.keys()
+        )
+        pol_softcap = float(ckpt.get("pol_softcap", args.get("pol_softcap", 0.0)))
         core = build_model(
             arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp,
             use_err_head=use_err, use_st_val=use_st, use_fut2_aux=use_fut2, use_tac2_aux=use_tac2,
             use_hl_gauss=use_hl, global_stem=use_gstem,
+            x0_skips=use_x0, relu2_ffn=use_relu2, pol_softcap=pol_softcap,
         ).cuda()
         core.load_state_dict(state)
 

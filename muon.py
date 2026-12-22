@@ -10,11 +10,35 @@ from typing import Dict, List, Tuple
 import torch
 
 
+_PE5_RAW = (
+    (8.287212, -23.595887, 17.300387),
+    (4.107059, -2.947850, 0.544843),
+    (3.948691, -2.908902, 0.551819),
+    (3.318420, -2.488488, 0.510049),
+    (2.300652, -1.668904, 0.418807),
+)
+_PE5_SAFETY = 1.01
+_POLAR_EXPRESS5_COEFFS = tuple(
+    (a / _PE5_SAFETY, b / (_PE5_SAFETY ** 3), c / (_PE5_SAFETY ** 5))
+    for a, b, c in _PE5_RAW
+)
+
+
 @torch.compile
 def _ns5_batched(X: torch.Tensor) -> torch.Tensor:
     """Batched 5-step quintic Newton-Schulz on [K, M, N] (M <= N) in BF16."""
     a, b, c = (3.4445, -4.7750, 2.0315)
     for _ in range(5):
+        A = torch.bmm(X, X.transpose(1, 2))
+        B = b * A + c * torch.bmm(A, A)
+        X = a * X + torch.bmm(B, X)
+    return X
+
+
+@torch.compile
+def _polar_express5_batched(X: torch.Tensor) -> torch.Tensor:
+    """Batched 5-step Polar Express (arXiv:2505.16932) safety-scaled BF16 minimax orthogonalization."""
+    for a, b, c in _POLAR_EXPRESS5_COEFFS:
         A = torch.bmm(X, X.transpose(1, 2))
         B = b * A + c * torch.bmm(A, A)
         X = a * X + torch.bmm(B, X)
@@ -35,6 +59,7 @@ class MuonAdamW:
         ns_steps: int = 5,
         cautious_wd: bool = False,
         val_fc_muon: bool = False,
+        polar_express: bool = False,
     ):
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
@@ -69,6 +94,7 @@ class MuonAdamW:
         self.weight_decay_val = weight_decay_val
         self.ns_steps = ns_steps
         self.cautious_wd = cautious_wd
+        self.polar_express = polar_express
         self.bufs = [torch.zeros_like(p) for p in muon_params]
 
         # Group Muon parameters by their flattened 2D shape (rows, cols) for single-launch batched bmm!
@@ -133,13 +159,16 @@ class MuonAdamW:
             torch._foreach_add_(bs, gs)
             us = torch._foreach_add(gs, bs, alpha=mom)
 
-            # Stack to [K, r, c], normalize per-matrix (ZERO CPU sync!), run batched NS5
+            # Stack to [K, r, c], normalize per-matrix (ZERO CPU sync!), run batched NS5 or Polar Express
             U = torch.stack([u.reshape(r, c) for u in us], dim=0).float()
             norms = U.flatten(1).norm(dim=1).view(-1, 1, 1)
-            X = (U / (norms + 1e-7)).bfloat16()
+            if self.polar_express:
+                X = (U / (norms * _PE5_SAFETY + 1e-7)).bfloat16()
+            else:
+                X = (U / (norms + 1e-7)).bfloat16()
             if transposed:
                 X = X.transpose(1, 2).contiguous()
-            X = _ns5_batched(X)
+            X = _polar_express5_batched(X) if self.polar_express else _ns5_batched(X)
             if transposed:
                 X = X.transpose(1, 2)
             X = X.to(ps[0].dtype)
