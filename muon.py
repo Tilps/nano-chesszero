@@ -33,6 +33,7 @@ class MuonAdamW:
         weight_decay_muon: float | None = None,
         weight_decay_val: float = 0.0,
         ns_steps: int = 5,
+        cautious_wd: bool = False,
     ):
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
@@ -64,6 +65,7 @@ class MuonAdamW:
         self.weight_decay_muon = weight_decay if weight_decay_muon is None else weight_decay_muon
         self.weight_decay_val = weight_decay_val
         self.ns_steps = ns_steps
+        self.cautious_wd = cautious_wd
         self.bufs = [torch.zeros_like(p) for p in muon_params]
 
         # Group Muon parameters by their flattened 2D shape (rows, cols) for single-launch batched bmm!
@@ -97,6 +99,9 @@ class MuonAdamW:
         self.lr_scale = scale
         for pg in self.adam.param_groups:
             pg["lr"] = self.lr_adam_base * scale
+
+    def set_momentum(self, mom: float) -> None:
+        self.momentum = float(mom)
 
     def zero_grad(self, set_to_none: bool = True) -> None:
         self.adam.zero_grad(set_to_none=set_to_none)
@@ -136,9 +141,14 @@ class MuonAdamW:
                 X = X.transpose(1, 2)
             X = X.to(ps[0].dtype)
 
-            # Apply decoupled weight decay + orthogonalized update
-            if wd > 0.0:
-                torch._foreach_mul_(ps, 1.0 - lr * wd)
-            step_lr = -lr * aspect
+            # Apply decoupled weight decay (or Cautious WD where update & WD agree) + orthogonalized update
             updates = [X[k].reshape_as(ps[k]) for k in range(len(ps))]
+            if wd > 0.0:
+                if self.cautious_wd:
+                    # step_lr = -lr*aspect, so X is subtracted; (upd * p) >= 0 means update & WD both shrink p toward 0
+                    for p, upd in zip(ps, updates):
+                        p.addcmul_(p, ((upd * p) >= 0).to(p.dtype), value=-lr * wd)
+                else:
+                    torch._foreach_mul_(ps, 1.0 - lr * wd)
+            step_lr = -lr * aspect
             torch._foreach_add_(ps, updates, alpha=step_lr)

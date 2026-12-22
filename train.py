@@ -680,6 +680,8 @@ def compute_loss(
     surprise_alpha: float = 0.0,
     wdl_weight: float = 1.5,
     pol_weight: float = 1.0,
+    hl_gauss_weight: float = 0.40,
+    hl_edges: torch.Tensor | None = None,
 ):
     # 1. Policy soft cross-entropy
     log_p = F.log_softmax(out["pol"].float(), dim=-1)
@@ -767,6 +769,19 @@ def compute_loss(
             loss_tac2 = F.binary_cross_entropy_with_logits(out["tac2"].float(), tac2_smooth)
             total = total + 0.15 * loss_tac2
 
+        if "hl_val" in out and hl_gauss_weight > 0.0:
+            with torch.no_grad():
+                q_tgt = (wdl_target[:, 0] - wdl_target[:, 2]).clamp(-1.0, 1.0).unsqueeze(-1)
+                e = hl_edges if hl_edges is not None else torch.linspace(
+                    -1.0, 1.0, 32, device=q_tgt.device, dtype=torch.float32
+                )
+                sigma = 0.75 * (2.0 / 31.0)
+                cdf = 0.5 * (1.0 + torch.erf((e.unsqueeze(0) - q_tgt) / (math.sqrt(2.0) * sigma)))
+                p = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(1e-7)
+                p = p / p.sum(dim=-1, keepdim=True)
+            loss_hl = -(p * F.log_softmax(out["hl_val"].float(), dim=-1)).sum(dim=-1).mean()
+            total = total + hl_gauss_weight * loss_hl
+
     return total, torch.stack([
         total.detach(), loss_pol.detach(), loss_wdl.detach(), loss_mlh.detach(),
         loss_qaux.detach(), loss_fut.detach(), loss_cq.detach(), loss_tac.detach(),
@@ -785,6 +800,9 @@ def main():
     ap.add_argument("--st-val-aux", action="store_true", help="Train KataGo +10-ply short-term tactical WDL aux head (0ms eval cost)")
     ap.add_argument("--fut2-aux", action="store_true", help="Predict board occupancy +2 plies ahead as aux head (0ms eval cost)")
     ap.add_argument("--tac2-aux", action="store_true", help="Predict 6 pure-rules multi-attack/hanging planes as aux head (0ms eval cost)")
+    ap.add_argument("--hl-gauss", action="store_true", help="Train 31-bin HL-Gauss categorical value aux head (0ms eval cost, default OFF)")
+    ap.add_argument("--hl-gauss-weight", type=float, default=0.40, help="Loss weight for 31-bin HL-Gauss value aux head")
+    ap.add_argument("--global-stem", action="store_true", help="Enable Lc0 BT3/BT4 global-context board embedding stem (default OFF)")
     ap.add_argument("--play-noise", type=float, default=1.0, help="Gumbel play-noise weight after temp_plies (1.0=standard, 0.2=clean GM play)")
     ap.add_argument("--fp16-infer", action="store_true", help="Use FP16 for self-play inference shadow model")
     ap.add_argument("--fp8-infer", action="store_true", help="Use Blackwell FP8 (torch._scaled_mm) for self-play inference Linear layers")
@@ -838,6 +856,8 @@ def main():
     ap.add_argument("--opt", type=str, default="muon", choices=["muon", "adamw"])
     ap.add_argument("--lr-muon", type=float, default=0.015)
     ap.add_argument("--wd-muon", type=float, default=0.004, help="Decoupled weight decay on Muon trunk matrices (prevents weight explosion without over-regularizing)")
+    ap.add_argument("--cwd", action="store_true", help="Enable Cautious Weight Decay in MuonAdamW (default OFF)")
+    ap.add_argument("--muon-mom-warmup", type=int, default=0, help="Warm Muon momentum 0.85->0.95 over N steps from start & post-growth (0=OFF)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--wd-adam", type=float, default=1e-4, help="Decoupled weight decay for AdamW parameter groups")
     ap.add_argument("--val-wd", type=float, default=0.0, help="Decoupled AdamW weight decay specifically for val_proj/val_fc (0.0=use --wd-adam)")
@@ -871,12 +891,17 @@ def main():
         if ckpt_arch and ckpt_arch != args.arch:
             print(f"[RESUME] Adopting checkpoint arch={ckpt_arch} (was {args.arch})", flush=True)
             args.arch = ckpt_arch
+        ckpt_gstem = bool(resume_ckpt.get("global_stem", ckpt_args.get("global_stem", False)))
+        if ckpt_gstem and not args.global_stem:
+            print("[RESUME] Adopting checkpoint global_stem=True", flush=True)
+            args.global_stem = True
     (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
 
     is_nhwc = args.arch.startswith("hybrid")
     model = build_model(args.arch, in_c=args.in_c, use_tac_aux=args.tac_aux, use_opp_aux=args.opp_aux,
                         use_err_head=args.err_head, use_st_val=args.st_val_aux,
-                        use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux).cuda()
+                        use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
+                        use_hl_gauss=args.hl_gauss, global_stem=args.global_stem).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
     ema_model = copy.deepcopy(model).eval()
@@ -956,6 +981,7 @@ def main():
                 weight_decay=args.wd_adam,
                 weight_decay_muon=args.wd_muon,
                 weight_decay_val=args.val_wd,
+                cautious_wd=args.cwd,
             )
         else:
             if args.val_wd > 0.0:
@@ -1164,6 +1190,8 @@ def main():
             sp_events[slot].record(sp_stream)
 
     grad_steps = 0
+    steps_since_reset = 0
+    hl_edges = torch.linspace(-1.0, 1.0, 32, device="cuda", dtype=torch.float32) if args.hl_gauss else None
     pending_new_samples = 0.0
     last_log_t = t_start
     last_save_t = t_start
@@ -1275,6 +1303,7 @@ def main():
                     target_arch, in_c=args.in_c, use_tac_aux=args.tac_aux, use_opp_aux=args.opp_aux,
                     use_err_head=args.err_head, use_st_val=args.st_val_aux,
                     use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
+                    use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -1292,6 +1321,7 @@ def main():
                 args.arch = target_arch
                 grow_lr_mult *= args.grow_lr_scale
                 grow_step_start = grad_steps
+                steps_since_reset = 0
                 infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt = build_runtime(
                     model, ema_model, lr_mult=grow_lr_mult
                 )
@@ -1373,6 +1403,8 @@ def main():
                         lr_s *= g_warm
                     set_lr(lr_s)
                     cur_lr_s = lr_s
+                    if args.opt == "muon" and args.muon_mom_warmup > 0:
+                        opt.set_momentum(0.85 + 0.10 * min(1.0, steps_since_reset / args.muon_mom_warmup))
 
                     (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                      mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t,
@@ -1395,6 +1427,8 @@ def main():
                         surprise_alpha=args.surprise_weight,
                         wdl_weight=args.wdl_weight,
                         pol_weight=args.pol_weight,
+                        hl_gauss_weight=args.hl_gauss_weight,
+                        hl_edges=hl_edges,
                     )
                     loss.backward()
                     gn = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -1403,6 +1437,7 @@ def main():
                     opt.step()
 
                     grad_steps += 1
+                    steps_since_reset += 1
                     if not swa_reset_done and frac >= cd_start:
                         sync_weights(ema_model, model)
                         swa_reset_done = True
@@ -1543,7 +1578,8 @@ def main():
 
             if args.save_every > 0 and (now - last_save_t >= args.save_every):
                 mins = int(round((now - t_start) / 60.0))
-                torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps, "args": vars(args)},
+                torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
+                            "global_stem": bool(args.global_stem), "args": vars(args)},
                            run_dir / f"ckpt_{mins:02d}m.pt")
                 print(f"[CKPT] saved ckpt_{mins:02d}m.pt at t={now-t_start:.1f}s", flush=True)
                 last_save_t = now
@@ -1552,7 +1588,8 @@ def main():
         drain_sp_pipeline()
         calibrate_bn(ema_model, replay, unpacker, is_nhwc, batches=32, batch_size=1024)
         st = get_combined_stats()
-        torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps, "args": vars(args)},
+        torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
+                    "global_stem": bool(args.global_stem), "args": vars(args)},
                    run_dir / "final.pt")
         if args.in_c == 34 and not args.tac_aux:
             try:

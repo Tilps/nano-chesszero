@@ -88,9 +88,11 @@ def _pad_rmsnorm(dst, src, c_old: int, c_new: int):
 
 @torch.no_grad()
 def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std: float = 0.02) -> None:
-    """Exact function-preserving width expansion from `src` (e.g. 6c2a_128) into `dst` (e.g. 6c2a_160/192)."""
+    """Exact function-preserving width expansion from `src` (e.g. 6c2a_128) into `dst` (e.g. 6c128_2a160/6c2a_160/192)."""
     c_old, c_new = src.c, dst.c
-    assert c_new >= c_old
+    c_conv_old = getattr(src, "c_conv", c_old)
+    c_conv_new = getattr(dst, "c_conv", c_new)
+    assert c_new >= c_old and c_conv_new >= c_conv_old
 
     # Kaiming conv init + matched running_var + small residual BN gamma=0.05 prevents a ~20x
     # step-1 train()/eval() BN variance jump while preserving <5e-3 invariance and non-zero grads!
@@ -100,8 +102,11 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
     # 1. Stem: Kaiming new channels + matched running_var=0.5 (sparse binary inputs) + small gamma=0.05
     _pad_conv2d(dst.stem[0], src.stem[0], copy_in=False, init_new_out=init_std, use_kaiming=use_kaiming)
     _pad_bn(dst.stem[1], src.stem[1], new_gamma=res_gamma, new_running_var=0.5)
+    if getattr(dst, "global_stem", False) and getattr(src, "global_stem", False):
+        _pad_linear(dst.gstem_fc1, src.gstem_fc1, init_new_out=0.0)
+        _pad_linear(dst.gstem_fc2, src.gstem_fc2, init_new_out=0.0)
 
-    # 2. Conv blocks (GlobalPoolSEResBlock)
+    # 2. Conv blocks (GlobalPoolSEResBlock; exact 100% copy when c_conv_new == c_conv_old)
     assert len(dst.convs) == len(src.convs)
     for b_dst, b_src in zip(dst.convs, src.convs):
         _pad_conv2d(b_dst.c1, b_src.c1, copy_in=True, init_new_out=init_std, use_kaiming=use_kaiming)
@@ -109,26 +114,37 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
         _pad_conv2d(b_dst.c2, b_src.c2, copy_in=True, init_new_out=init_std, use_kaiming=use_kaiming)
         _pad_bn(b_dst.n2, b_src.n2, new_gamma=res_gamma, new_running_var=1.0)
 
-        # SE1 takes cat([g_mean(C), g_rms(C)]) -> copy [0:c_old] and [c_new:c_new+c_old]
+        # SE1 takes cat([g_mean(C_conv), g_rms(C_conv)]) -> copy [0:c_conv_old] and [c_conv_new:c_conv_new+c_conv_old]
         se_mid_old = b_src.se1.out_features
         se_mid_new = b_dst.se1.out_features
         b_dst.se1.weight.data.zero_()
-        b_dst.se1.weight.data[:se_mid_old, :c_old].copy_(b_src.se1.weight.detach()[:, :c_old])
-        b_dst.se1.weight.data[:se_mid_old, c_new:c_new + c_old].copy_(b_src.se1.weight.detach()[:, c_old:])
+        b_dst.se1.weight.data[:se_mid_old, :c_conv_old].copy_(b_src.se1.weight.detach()[:, :c_conv_old])
+        b_dst.se1.weight.data[:se_mid_old, c_conv_new:c_conv_new + c_conv_old].copy_(b_src.se1.weight.detach()[:, c_conv_old:])
         if se_mid_new > se_mid_old:
-            b_dst.se1.weight.data[se_mid_old:, :c_old].normal_(0.0, init_std)
-            b_dst.se1.weight.data[se_mid_old:, c_new:c_new + c_old].normal_(0.0, init_std)
+            b_dst.se1.weight.data[se_mid_old:, :c_conv_old].normal_(0.0, init_std)
+            b_dst.se1.weight.data[se_mid_old:, c_conv_new:c_conv_new + c_conv_old].normal_(0.0, init_std)
         b_dst.se1.bias.data.zero_()
         b_dst.se1.bias.data[:se_mid_old].copy_(b_src.se1.bias.detach())
         # Note: for g_rms on zero channels, sqrt(0 + 1e-4) = 0.01, which multiplies by weight=0 in se1!
 
-        # SE2 outputs cat([s(C), b(C)]) -> copy [0:c_old] and [c_new:c_new+c_old], zero new channel bias!
+        # SE2 outputs cat([s(C_conv), b(C_conv)]) -> copy [0:c_conv_old] and [c_conv_new:c_conv_new+c_conv_old], zero new channel bias!
         b_dst.se2.weight.data.zero_()
-        b_dst.se2.weight.data[:c_old, :se_mid_old].copy_(b_src.se2.weight.detach()[:c_old, :])
-        b_dst.se2.weight.data[c_new:c_new + c_old, :se_mid_old].copy_(b_src.se2.weight.detach()[c_old:, :])
+        b_dst.se2.weight.data[:c_conv_old, :se_mid_old].copy_(b_src.se2.weight.detach()[:c_conv_old, :])
+        b_dst.se2.weight.data[c_conv_new:c_conv_new + c_conv_old, :se_mid_old].copy_(b_src.se2.weight.detach()[c_conv_old:, :])
         b_dst.se2.bias.data.zero_()
-        b_dst.se2.bias.data[:c_old].copy_(b_src.se2.bias.detach()[:c_old])
-        b_dst.se2.bias.data[c_new:c_new + c_old].copy_(b_src.se2.bias.detach()[c_old:])
+        b_dst.se2.bias.data[:c_conv_old].copy_(b_src.se2.bias.detach()[:c_conv_old])
+        b_dst.se2.bias.data[c_conv_new:c_conv_new + c_conv_old].copy_(b_src.se2.bias.detach()[c_conv_old:])
+
+    # 2b. Optional conv_to_attn bridge (e.g. hybrid_6c2a_128 -> hybrid_6c128_2a160: [I_128; 0_32])
+    src_bridge = getattr(src, "conv_to_attn", None)
+    dst_bridge = getattr(dst, "conv_to_attn", None)
+    if dst_bridge is not None:
+        if src_bridge is not None:
+            _pad_linear(dst_bridge, src_bridge, init_new_out=0.0)
+        else:
+            dst_bridge.weight.data.zero_()
+            eye = torch.eye(c_conv_old, device=dst_bridge.weight.device, dtype=dst_bridge.weight.dtype)
+            dst_bridge.weight.data[:c_conv_old, :c_conv_old].copy_(eye)
 
     # 3. pos_emb: zero on new channels [c_old:c_new] so t[:, :, c_old:] == 0 entering attn0!
     dst.pos_emb.data.zero_()
@@ -155,9 +171,12 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
             w_dst[:, h_old:, :, :c_old].normal_(0.0, init_std)
         a_dst.qkv.weight.data.copy_(w_dst.reshape(3 * c_new, c_new))
 
-        # o_proj: input [h_old*hd .. h_new*hd] -> zero outgoing weight into ALL channels (0 perturbation!)
+        # o_proj: zero outgoing weight into old channels [:c_old] (0 perturbation!);
+        # small init on [c_old:, h_old*hd:] breaks residual-stream saddle point when c_conv_new == c_conv_old!
         a_dst.o_proj.weight.data.zero_()
         a_dst.o_proj.weight.data[:c_old, :h_old * hd].copy_(a_src.o_proj.weight.detach())
+        if c_new > c_old and h_new > h_old and init_std > 0.0:
+            a_dst.o_proj.weight.data[c_old:, h_old * hd:].normal_(0.0, init_std)
 
         # SwiGLU FFN: w12 outputs [2, ffn], w3 takes [ffn] -> c
         _pad_rmsnorm(a_dst.norm2, a_src.norm2, c_old, c_new)
@@ -229,7 +248,7 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
         dst.val_fc.bias.data.zero_()
         dst.val_fc.bias.data[:vf_old].copy_(src.val_fc.bias.detach())
 
-    for attr in ("wdl_head", "mlh_head", "q_aux_head", "err_head", "st_val_head"):
+    for attr in ("wdl_head", "mlh_head", "q_aux_head", "err_head", "st_val_head", "hl_val_head"):
         if hasattr(dst, attr) and hasattr(src, attr):
             _pad_linear(getattr(dst, attr), getattr(src, attr), init_new_out=0.0)
 
