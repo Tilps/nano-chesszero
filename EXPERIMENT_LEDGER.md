@@ -464,3 +464,23 @@
   - **120g Autopsy (`scripts/analyze_games.py` on `SF11/12/13`, `29W-47L-44D = 42.5%`):** Middlegame blunders dropped `1.12% -> 0.99%`, raw NN middlegame `Q_MSE_sf=0.1042` (vs `run_2h_4` `0.1137`), raw value blindness `80% -> 72%` (`29/40`), low-time (`<120ms`) first loss-blunders `4/47` (`8.5%`), only `1/47` losses started in endgame.
   - **Takeaway:** All three 2-hour `3.98M` runs (`run_2h_4/5/6`) converge tightly to **`40.00%` vs 1-core SF12 NNUE** under `W0.2a + cf=2.0` (`~56–62.5%` vs SF11), with `--fut2-aux --tac2-aux` delivering its biggest Elo jump in 10m/1h (`Attempt 21`) while improving calibration/blunder/jitter metrics at 2h saturation — confirming that breaking past the `40%` SF12 ceiling now calls for **scaling model capacity & search depth on a 4-hour rung (`C=160->192`, `N->160..192`)**!
 
+### 8.5 Track 2 — Isolated UCI Search & TM Levers (`A1–A5`, 300g `4+0.04` SPRT Sprint `S1–S5`)
+- Implemented 5 strictly opt-in, default-OFF search/TM levers in [uci_mcts.cpp](cpp/uci_mcts.cpp) and [uci_engine.py](uci_engine.py):
+  - **A1 (`--puct-v-scale`):** Variance-aware PUCT scaling (`puct_v_scale=0.5`, `puct_v_prior_w=2.0`).
+  - **A2 (`--tm-smooth`):** Lc0 Smooth reuse-compensated TM + N-vs-Q conflict extension.
+  - **A3 (`--kld-min-gain`):** Lc0 KLDGain quiet-position early stopping (`2e-5`, interval `1500`).
+  - **A4 (`--prior-damp-beta`):** Tilps/lc0 `prior_damp_blunder` (`beta=8.0`, `margin=0.08`, `min_visits=8`).
+  - **A5 (`--fresh-visit-readout`):** Tilps/lc0 `fresh_visit_readout` (`min_share=0.65`, `max_leader_share=0.10`, `min_q_margin=0.015`).
+- **Kiwipete `1500ms` `--telemetry` (`runs/run_2h_4/final.pt`):**
+  - Baseline (all OFF): **`175,742` NPS** (`256,749n`, `d=18.8`, `fill=95.3%`, `coll/b=52.9`, `ms(g=802.3 w=135.4 s=370.1)`)
+  - A4 `--prior-damp-beta 8.0`: `144,304` NPS (**`-17.9%`**, `210,758n`, `d=18.4`, `fill=89.3%`, `coll/b=95.4`, `ms(g=1071.4 w=44.5 s=216.7)`)
+  - A1 `--puct-v-scale 0.5`: `155,369` NPS (**`-11.6%`**, `226,978n`, `d=18.7`, `fill=94.4%`, `coll/b=68.4`, `ms(g=817.6 w=129.4 s=375.8)`)
+- **Isolated `4+0.04` SPRT Screening (`runs/run_2h_4/final.pt`, `[-10, +30]`, `α=β=0.10`, `60g` each, `--concurrency 1`, `--pst 1.45 --vst 0.90`, `300/300` clean games, `0` forfeits):**
+  - **S1 (`A4 --prior-damp-beta 8.0`):** `11W-13L-36D` (`48.33%`, `-11.59 ± 45.52 Elo`, `nElo -22.52`, `LLR -0.64`, `LOS 30.8%`, `Ptnml [0,9,14,7,0]`, `d=15.14/15.18`, `avg_ms 102.2/102.0`)
+  - **S2 (`A5 --fresh-visit-readout`):** `8W-10L-42D` (`48.33%`, `-11.59 ± 39.31 Elo`, `nElo -26.04`, `LLR -0.71`, `LOS 28.1%`, `Ptnml [0,7,18,5,0]`, `d=15.20/15.26`, `avg_ms 112.2/113.2`)
+  - **S3 (`A1 --puct-v-scale 0.5`):** **`15W-13L-32D` (`51.67%`, `+11.59 ± 53.55 Elo`, `nElo +19.18`, `LLR +0.18`, `LOS 66.6%`, `Ptnml [0,9,11,9,1]`, `d=15.27/15.22`, `avg_ms 106.5/106.1`)**
+  - **S4 (`A2 --tm-smooth`):** `11W-13L-36D` (`48.33%`, `-11.59 ± 45.52 Elo`, `nElo -22.52`, `LLR -0.64`, `LOS 30.8%`, `Ptnml [0,9,14,7,0]`, `d=15.24/15.25`, `avg_ms 107.6/107.6`)
+  - **S5 (`A3 --kld-min-gain 2e-5`):** **`13W-12L-35D` (`50.83%`, `+5.79 ± 37.74 Elo`, `nElo +13.54`, `LLR +0.07`, `LOS 61.9%`, `Ptnml [0,5,19,6,0]`, `d=15.18/15.17`, `avg_ms 103.1/102.4`)**
+- **Verdict:** All 5 remain opt-in default-OFF. Only **A1 (`PUCT-V`, `+11.6 Elo`, `LOS 66.6%`, `+0.05` deeper despite `-11.6%` NPS)** and **A3 (`KLDGain`, `+5.8 Elo`, `LOS 61.9%`, 0 NPS cost)** trended positive; **A4 (`prior_damp_blunder`)** held `48.33%` despite a `-17.9%` NPS hit (`coll/b 52.9 -> 95.4`), making all three strong revisitable candidates at longer TCs or on larger/slower networks.
+
+

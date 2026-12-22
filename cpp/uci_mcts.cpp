@@ -112,6 +112,20 @@ struct UciConfig {
   float vl_q;           // 0.0f = Lc0 visit-only virtual loss; >0 = Q virtual loss penalty
   float pst_root;       // 0.0f = unchanged (use pst); >0 = root policy softmax temperature
   float pst;            // GPU policy softmax temperature (used for pst/pst_root re-tempering)
+  // Track 2 Part 1 (A1) Variance-Aware PUCT (appended at end for ABI backward compatibility!)
+  float puct_v_scale;   // 0.0f = OFF; >0 = KataGo variance-scaled cpuct
+  float puct_v_prior_w; // default 2.0f; prior weight for empirical variance regularization
+  // Track 2 Part 2 (A4) Tilps/lc0 prior_damp_blunder (77a06c79)
+  float prior_damp_beta;       // 0.0f = OFF; Lc0 default 8.0f
+  float prior_damp_margin;     // default 0.08f
+  int   prior_damp_min_visits; // default 8
+  float prior_damp_ramp_k;     // default 24.0f
+  float prior_damp_floor;      // default 0.05f
+  // Track 2 Part 2 (A5) Tilps/lc0 fresh_visit_readout (b9845c5f)
+  float fresh_ro_min_share;        // 0.0f = OFF; Lc0 default 0.65f
+  float fresh_ro_max_leader_share; // default 0.10f
+  float fresh_ro_min_q_margin;     // default 0.015f
+  int   fresh_ro_min_nodes;        // default 64
 };
 
 struct PendingLeaf {
@@ -141,6 +155,11 @@ struct UciEngine {
   bool has_prev = false;
   uint64_t hash_hist[1024]{};
   int hist_len = 0;
+
+  // Snapshot of root child visits at set_position() for A5 fresh_visit_readout (0 bytes in LowNode/Edge!)
+  uint32_t root_init_edge_visits[UCI_MAX_LEGAL]{};
+  uint16_t root_init_edge_moves[UCI_MAX_LEGAL]{};
+  int root_init_edge_cnt = 0;
 
   std::vector<CacheEntry> cache;
   std::vector<PendingLeaf> pending[2];
@@ -222,6 +241,7 @@ struct UciEngine {
     }
     root_idx = alloc_node(root_board.hash);
     dag_insert(root_board.hash, root_idx);
+    root_init_edge_cnt = 0;
   }
 
   void new_game() {
@@ -361,6 +381,21 @@ struct UciEngine {
     } else {
       clear_tree();
     }
+
+    // Snapshot initial root child visits for A5 fresh_visit_readout (abandoned tree-reuse leader override)
+    root_init_edge_cnt = 0;
+    if (root_idx > 0 && root_idx < nodes.size() && nodes[root_idx].expanded == 1 && nodes[root_idx].visits > 0) {
+      const LowNode& r = nodes[root_idx];
+      uint32_t fe = r.first_edge;
+      int cnt = std::min((int)r.num_edges, UCI_MAX_LEGAL);
+      bool any_nonzero = false;
+      for (int i = 0; i < cnt; ++i) {
+        root_init_edge_visits[i] = edges[fe + i].visits;
+        root_init_edge_moves[i] = edges[fe + i].move_data;
+        if (edges[fe + i].visits > 0) any_nonzero = true;
+      }
+      if (any_nonzero) root_init_edge_cnt = cnt;
+    }
     return nodes[root_idx].visits;
   }
 
@@ -499,6 +534,15 @@ struct UciEngine {
     return base_c + cfg.cpuct_factor * lg;
   }
 
+  inline float calc_puct_v_mult(const LowNode& nd) const {
+    float q_mean = nd.wl_sum / nd.weight_sum;
+    float emp_var = std::max(0.0f, nd.wl_sq_sum / nd.weight_sum - q_mean * q_mean);
+    float pw = std::max(0.1f, cfg.puct_v_prior_w);
+    float reg_var = (nd.weight_sum * emp_var + pw * 0.16f) / (nd.weight_sum + pw);
+    float stdev = std::sqrt(reg_var);
+    return std::clamp(1.0f + cfg.puct_v_scale * (stdev / 0.40f - 1.0f), 0.60f, 1.80f);
+  }
+
   inline float node_q(const LowNode& nd) const {
     if (cfg.soft_beta > 0.0f && nd.visits > 1 && nd.expanded == 1 && !nd.forced_single) {
       return nd.q_soft;
@@ -516,8 +560,8 @@ struct UciEngine {
     int ne = u.num_edges;
     if (ne <= 1) return 0;
 
-    // Fast path when F4b cert_beta == 0 (zero stack arrays, zero extra branch/exp overhead!)
-    if (cfg.cert_beta <= 0.0f) {
+    // Fast path when both F4b cert_beta == 0 and prior_damp_beta == 0 (zero stack arrays, zero extra branch/exp overhead!)
+    if (cfg.cert_beta <= 0.0f && cfg.prior_damp_beta <= 0.0f) {
       uint32_t local_n = 1;
       float visited_p = 0.0f;
       for (int i = 0; i < ne; ++i) {
@@ -527,7 +571,11 @@ struct UciEngine {
         if (en > 0) visited_p += e.prior;
       }
       float sqrt_n = std::sqrt((float)local_n);
-      float c_sqrt = get_cpuct(local_n, is_root) * sqrt_n;
+      float cpuct = get_cpuct(local_n, is_root);
+      if (cfg.puct_v_scale > 0.0f && u.weight_sum > 1e-4f) {
+        cpuct *= calc_puct_v_mult(u);
+      }
+      float c_sqrt = cpuct * sqrt_n;
       float parent_q = node_q(u);
       float fpu = parent_q - (is_root ? cfg.fpu_red_root : cfg.fpu_red) * std::sqrt(visited_p);
       int best_i = 0;
@@ -560,6 +608,8 @@ struct UciEngine {
     uint32_t local_n = 1;
     float visited_p = 0.0f;
     float q_max_vis = -2.0f;
+    uint32_t leader_n = 0;
+    float leader_q = -2.0f;
     float cq_arr[UCI_MAX_LEGAL];
     float p_scale[UCI_MAX_LEGAL];
     for (int i = 0; i < ne; ++i) {
@@ -573,11 +623,15 @@ struct UciEngine {
         const LowNode& ch = nodes[e.child_node];
         if (ch.term_state == -1) {
           cq_arr[i] = 1.50f - 0.002f * (float)ch.mate_ply;
+          if (e.visits > leader_n) { leader_n = e.visits; leader_q = 1.0f; }
         } else if (ch.term_state == 1) {
           cq_arr[i] = -1.50f + 0.001f * (float)ch.mate_ply;
+          if (e.visits > leader_n) { leader_n = e.visits; leader_q = -1.0f; }
         } else if (ch.visits > 0) {
-          cq_arr[i] = -node_q(ch);
-          if (e.visits >= 4 && cq_arr[i] > q_max_vis) q_max_vis = cq_arr[i];
+          float qv = -node_q(ch);
+          cq_arr[i] = qv;
+          if (e.visits >= 4 && qv > q_max_vis) q_max_vis = qv;
+          if (e.visits > leader_n) { leader_n = e.visits; leader_q = qv; }
         }
       }
     }
@@ -607,8 +661,47 @@ struct UciEngine {
       }
     }
 
+    // A4: Tilps/lc0 prior_damp_blunder (77a06c79): exponential prior damping for confirmed suboptimal moves
+    if (cfg.prior_damp_beta > 0.0f) {
+      const uint32_t damp_min_n = (uint32_t)std::max(1, cfg.prior_damp_min_visits);
+      if (local_n >= 2 * damp_min_n && leader_n >= damp_min_n) {
+        const float damp_margin = cfg.prior_damp_margin;
+        const float damp_ramp_k = cfg.prior_damp_ramp_k;
+        const float damp_floor = std::clamp(cfg.prior_damp_floor, 0.0f, 1.0f);
+        float damped_mass = 0.0f;
+        for (int i = 0; i < ne; ++i) {
+          const Edge& e = edges[fe + i];
+          if (e.visits <= damp_min_n || e.child_node == 0) continue;
+          const LowNode& ch = nodes[e.child_node];
+          if (ch.term_state == 0 && ch.visits == 0) continue;
+          const float cq = (ch.term_state == -1) ? 1.0f : ((ch.term_state == 1) ? -1.0f : cq_arr[i]);
+          const float dq_eff = (leader_q - cq) - damp_margin;
+          if (dq_eff > 0.0f) {
+            const float n_ex = (float)(e.visits - damp_min_n);
+            const float ramp = (damp_ramp_k > 0.0f) ? (n_ex / (n_ex + damp_ramp_k)) : 1.0f;
+            const float mult =
+                damp_floor +
+                (1.0f - damp_floor) * std::exp(std::max(-20.0f, -cfg.prior_damp_beta * ramp * dq_eff));
+            p_scale[i] *= mult;
+            damped_mass += e.prior * (1.0f - mult);
+          }
+        }
+        if (damped_mass > 1e-4f) {
+          const float ren = std::min(2.5f, 1.0f / std::max(1e-6f, 1.0f - damped_mass));
+          for (int i = 0; i < ne; ++i) {
+            if (edges[fe + i].visits >= damp_min_n) {
+              p_scale[i] *= ren;
+            }
+          }
+        }
+      }
+    }
+
     float sqrt_n = std::sqrt((float)local_n);
     float c = get_cpuct(local_n, is_root);
+    if (cfg.puct_v_scale > 0.0f && u.weight_sum > 1e-4f) {
+      c *= calc_puct_v_mult(u);
+    }
     float parent_q = node_q(u);
     float fpu = parent_q - (is_root ? cfg.fpu_red_root : cfg.fpu_red) * std::sqrt(visited_p);
 
@@ -1454,6 +1547,62 @@ struct UciEngine {
       }
     }
 
+    // A5: Tilps/lc0 fresh_visit_readout (b9845c5f): surgical abandoned-leader root readout override
+    if (mate_i < 0 && has_non_loss && chosen == best1 && cfg.fresh_ro_min_share > 0.0f &&
+        root_init_edge_cnt > 0 && r.num_edges >= 2) {
+      const Edge& lead_e = edges[fe + best1];
+      if (lead_e.visits > 0 && lead_e.child_node > 0 &&
+          nodes[lead_e.child_node].term_state == 0 && nodes[lead_e.child_node].visits > 0) {
+        auto get_init_n = [this](int idx, uint16_t mv) -> uint32_t {
+          if (idx < root_init_edge_cnt && root_init_edge_moves[idx] == mv) {
+            return root_init_edge_visits[idx];
+          }
+          for (int k = 0; k < root_init_edge_cnt; ++k) {
+            if (root_init_edge_moves[k] == mv) return root_init_edge_visits[k];
+          }
+          return 0;
+        };
+        const uint32_t min_fresh = (uint32_t)std::max(1, cfg.fresh_ro_min_nodes);
+        uint64_t sum_fresh = 0;
+        for (int i = 0; i < r.num_edges; ++i) {
+          const Edge& e = edges[fe + i];
+          const uint32_t n_init = get_init_n(i, e.move_data);
+          if (e.visits > n_init) sum_fresh += (uint64_t)(e.visits - n_init);
+        }
+        if (sum_fresh >= min_fresh) {
+          const uint32_t lead_init = get_init_n(best1, lead_e.move_data);
+          const uint32_t lead_fresh = (lead_e.visits > lead_init) ? (lead_e.visits - lead_init) : 0;
+          const double lead_share = (double)lead_fresh / (double)sum_fresh;
+          if (lead_share <= (double)cfg.fresh_ro_max_leader_share) {
+            const float lead_q = -node_q(nodes[lead_e.child_node]);
+            const float min_q_margin = cfg.fresh_ro_min_q_margin;
+            const double min_share = (double)cfg.fresh_ro_min_share;
+            int best_f_idx = -1;
+            uint32_t best_fresh = 0;
+            for (int i = 0; i < r.num_edges; ++i) {
+              if (i == best1) continue;
+              const Edge& cand = edges[fe + i];
+              if (cand.visits == 0 || cand.child_node == 0) continue;
+              const LowNode& ch = nodes[cand.child_node];
+              if (ch.term_state != 0 || ch.visits == 0) continue;
+              const uint32_t c_init = get_init_n(i, cand.move_data);
+              const uint32_t c_fresh = (cand.visits > c_init) ? (cand.visits - c_init) : 0;
+              if (c_fresh < min_fresh) continue;
+              const double c_share = (double)c_fresh / (double)sum_fresh;
+              const float c_q = -node_q(ch);
+              if (c_share >= min_share && (c_q - lead_q) >= min_q_margin && c_fresh > best_fresh) {
+                best_fresh = c_fresh;
+                best_f_idx = i;
+              }
+            }
+            if (best_f_idx >= 0) {
+              chosen = best_f_idx;
+            }
+          }
+        }
+      }
+    }
+
     // Export consistent (n1, q1) for chosen and (n2, q2) for strongest other move (i != chosen)
     const Edge& c1 = edges[fe + chosen];
     s.best_move_data = (mate_i >= 0) ? s.mate_move_data : c1.move_data;
@@ -1493,6 +1642,54 @@ struct UciEngine {
       s.q2 = s.q1 - 0.5f;
     }
     return s;
+  }
+
+  int get_root_visits(uint32_t* out_n, int max_n) const {
+    if (root_idx == 0 || root_idx >= nodes.size()) return 0;
+    const LowNode& r = nodes[root_idx];
+    if (r.expanded != 1 || r.num_edges == 0) return 0;
+    int nc = std::min((int)r.num_edges, std::max(0, max_n));
+    if (!out_n || nc <= 0) return 0;
+    uint32_t fe = r.first_edge;
+    for (int i = 0; i < nc; ++i) {
+      out_n[i] = edges[fe + i].visits;
+    }
+    return nc;
+  }
+
+  int get_root_conflict() const {
+    if (root_idx == 0 || root_idx >= nodes.size()) return 0;
+    const LowNode& r = nodes[root_idx];
+    if (r.expanded != 1 || r.num_edges <= 1 || r.term_state == 1) return 0;
+    uint32_t fe = r.first_edge;
+    int best_n_idx = -1;
+    uint32_t max_n = 0;
+    float q_best_n = -2.0f;
+    for (int i = 0; i < r.num_edges; ++i) {
+      const Edge& e = edges[fe + i];
+      if (e.visits == 0 || e.child_node == 0) continue;
+      const LowNode& ch = nodes[e.child_node];
+      if (ch.term_state == -1) return 0;
+      if (ch.term_state == 1 || ch.visits == 0) continue;
+      float q = -node_q(ch);
+      if (best_n_idx < 0 || e.visits > max_n || (e.visits == max_n && q > q_best_n)) {
+        best_n_idx = i;
+        max_n = e.visits;
+        q_best_n = q;
+      }
+    }
+    if (best_n_idx < 0 || max_n < 32) return 0;
+    const float min_n = 0.15f * (float)max_n;
+    for (int i = 0; i < r.num_edges; ++i) {
+      if (i == best_n_idx) continue;
+      const Edge& e = edges[fe + i];
+      if ((float)e.visits < min_n || e.child_node == 0) continue;
+      const LowNode& ch = nodes[e.child_node];
+      if (ch.term_state == 1 || ch.visits == 0) continue;
+      float q = -node_q(ch);
+      if (q > q_best_n + 0.015f) return 1;
+    }
+    return 0;
   }
 
   void get_best_uci(char* out_str, int* out_cp, int* out_depth) const {
@@ -1551,6 +1748,14 @@ void uci_get_root_meta(void* h, int* out_pc, float* out_mlh) {
 
 void uci_get_best(void* h, char* out_uci, int* out_cp, int* out_depth) {
   static_cast<UciEngine*>(h)->get_best_uci(out_uci, out_cp, out_depth);
+}
+
+int uci_get_root_visits(void* h, uint32_t* out_n, int max_n) {
+  return static_cast<const UciEngine*>(h)->get_root_visits(out_n, max_n);
+}
+
+int uci_get_root_conflict(void* h) {
+  return static_cast<const UciEngine*>(h)->get_root_conflict();
 }
 
 void uci_get_stats(void* h, uint64_t* out_u64) {

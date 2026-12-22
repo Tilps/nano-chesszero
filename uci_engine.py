@@ -61,7 +61,38 @@ class UciConfig(ctypes.Structure):
         ("vl_q", ctypes.c_float),
         ("pst_root", ctypes.c_float),
         ("pst", ctypes.c_float),
+        ("puct_v_scale", ctypes.c_float),
+        ("puct_v_prior_w", ctypes.c_float),
+        ("prior_damp_beta", ctypes.c_float),
+        ("prior_damp_margin", ctypes.c_float),
+        ("prior_damp_min_visits", ctypes.c_int),
+        ("prior_damp_ramp_k", ctypes.c_float),
+        ("prior_damp_floor", ctypes.c_float),
+        ("fresh_ro_min_share", ctypes.c_float),
+        ("fresh_ro_max_leader_share", ctypes.c_float),
+        ("fresh_ro_min_q_margin", ctypes.c_float),
+        ("fresh_ro_min_nodes", ctypes.c_int),
     ]
+
+
+def compute_kld_gain(prev_p: list[float] | None, visits, delta_v: int) -> tuple[list[float] | None, float]:
+    """Compute root visit distribution p_now and KL-divergence gain per new visit."""
+    total = 0
+    for v in visits:
+        total += int(v)
+    if total <= 0:
+        return None, float("inf")
+    inv_t = 1.0 / float(total)
+    p_now = [int(v) * inv_t for v in visits]
+    if prev_p is None or len(prev_p) != len(p_now):
+        return p_now, float("inf")
+    kl = 0.0
+    for pn, pp in zip(p_now, prev_p):
+        if pn > 0.0:
+            kl += pn * math.log((pn + 1e-9) / (pp + 1e-9))
+    if kl < 0.0:
+        kl = 0.0
+    return p_now, kl / max(1, int(delta_v))
 
 
 def load_uci_lib(lib_path: str | None = None) -> ctypes.CDLL:
@@ -79,6 +110,12 @@ def load_uci_lib(lib_path: str | None = None) -> ctypes.CDLL:
     lib.uci_get_summary.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     if hasattr(lib, "uci_get_root_meta"):
         lib.uci_get_root_meta.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)]
+    if hasattr(lib, "uci_get_root_visits"):
+        lib.uci_get_root_visits.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        lib.uci_get_root_visits.restype = ctypes.c_int
+    if hasattr(lib, "uci_get_root_conflict"):
+        lib.uci_get_root_conflict.argtypes = [ctypes.c_void_p]
+        lib.uci_get_root_conflict.restype = ctypes.c_int
     lib.uci_get_best.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
     lib.uci_get_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     lib.uci_get_stats_ex.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -164,7 +201,14 @@ class NativeUciRunner:
                  dag_mode: int = 1, telemetry: bool = False, tm_open_curve: bool = False,
                  tm_phase_v2: bool = False,
                  lib_path: str | None = None, vl_q: float = 0.0, pst_root: float = 0.0,
-                 sync_first_batch: bool = False):
+                 sync_first_batch: bool = False,
+                 puct_v_scale: float = 0.0, puct_v_prior_w: float = 2.0,
+                 tm_smooth: bool = False, kld_min_gain: float = 0.0, kld_interval: int = 1500,
+                 prior_damp_beta: float = 0.0, prior_damp_margin: float = 0.08,
+                 prior_damp_min_visits: int = 8, prior_damp_ramp_k: float = 24.0,
+                 prior_damp_floor: float = 0.05,
+                 fresh_ro_min_share: float = 0.0, fresh_ro_max_leader_share: float = 0.10,
+                 fresh_ro_min_q_margin: float = 0.015, fresh_ro_min_nodes: int = 64):
         self.ckpt_path = ckpt_path
         self.use_ema = use_ema
         self.mb = minibatch
@@ -202,6 +246,22 @@ class NativeUciRunner:
         self.vl_q = vl_q
         self.pst_root = pst_root
         self.sync_first_batch = sync_first_batch
+        self.puct_v_scale = puct_v_scale
+        self.puct_v_prior_w = puct_v_prior_w
+        self.tm_smooth = tm_smooth
+        self.kld_min_gain = kld_min_gain
+        self.kld_interval = max(1, int(kld_interval))
+        self.prior_damp_beta = prior_damp_beta
+        self.prior_damp_margin = prior_damp_margin
+        self.prior_damp_min_visits = max(1, int(prior_damp_min_visits))
+        self.prior_damp_ramp_k = prior_damp_ramp_k
+        self.prior_damp_floor = prior_damp_floor
+        self.fresh_ro_min_share = fresh_ro_min_share
+        self.fresh_ro_max_leader_share = fresh_ro_max_leader_share
+        self.fresh_ro_min_q_margin = fresh_ro_min_q_margin
+        self.fresh_ro_min_nodes = max(1, int(fresh_ro_min_nodes))
+        self.reuse_ema = 0.30
+        self.nps_ema = 160000.0
         self.need_err = False
         self._pos_ms = 0.0
         self.move_num = 0
@@ -326,6 +386,17 @@ class NativeUciRunner:
             vl_q=self.vl_q,
             pst_root=self.pst_root,
             pst=self.pst,
+            puct_v_scale=self.puct_v_scale,
+            puct_v_prior_w=self.puct_v_prior_w,
+            prior_damp_beta=self.prior_damp_beta,
+            prior_damp_margin=self.prior_damp_margin,
+            prior_damp_min_visits=self.prior_damp_min_visits,
+            prior_damp_ramp_k=self.prior_damp_ramp_k,
+            prior_damp_floor=self.prior_damp_floor,
+            fresh_ro_min_share=self.fresh_ro_min_share,
+            fresh_ro_max_leader_share=self.fresh_ro_max_leader_share,
+            fresh_ro_min_q_margin=self.fresh_ro_min_q_margin,
+            fresh_ro_min_nodes=self.fresh_ro_min_nodes,
         )
         self.eng = self.lib.uci_create(ctypes.byref(cfg))
         self.stm_white = True
@@ -334,6 +405,7 @@ class NativeUciRunner:
         self.summary_f32 = (ctypes.c_float * 4)()
         self.summary_i32 = (ctypes.c_int * 3)()
         self.stats_u64 = (ctypes.c_uint64 * 10)()
+        self.root_visits_u32 = (ctypes.c_uint32 * UCI_MAX_LEGAL)()
         self._ready = True
 
     def _launch_gpu(self, slot: int, B: int):
@@ -399,6 +471,20 @@ class NativeUciRunner:
             self.lib.uci_get_root_meta(self.eng, ctypes.byref(pc), ctypes.byref(mlh))
             return int(pc.value), float(mlh.value)
         return 32, -1.0
+
+    def _root_conflict(self, n1: int, n2: int, q1: float, q2: float) -> bool:
+        if q2 > q1 + 0.015 and n2 >= 0.15 * max(1, n1):
+            return True
+        if hasattr(self.lib, "uci_get_root_conflict"):
+            return bool(self.lib.uci_get_root_conflict(self.eng))
+        return False
+
+    def _apply_tm_smooth(self, raw_base_ms: float, usable: float, init_v: int) -> float:
+        equiv_init_ms = 1000.0 * float(init_v) / max(30000.0, self.nps_ema)
+        total_eq_ms = raw_base_ms / max(0.35, 1.0 - self.reuse_ema)
+        hi_ms = min(usable * 0.42, 1.60 * raw_base_ms)
+        lo_ms = min(hi_ms, min(raw_base_ms, max(45.0, 0.35 * raw_base_ms)))
+        return max(lo_ms, min(hi_ms, total_eq_ms - 0.70 * equiv_init_ms))
 
     def _calc_phase_v2_budget(self, usable: float, inc: float, pc: int, raw_mlh: float) -> tuple[float, float]:
         if raw_mlh >= 0.0:
@@ -477,11 +563,19 @@ class NativeUciRunner:
             hard_ms = 1e9
             adaptive = False
 
+        raw_base_ms = base_ms
+        if adaptive and self.tm_smooth:
+            base_ms = self._apply_tm_smooth(raw_base_ms, usable, init_v)
+            hard_ms = min(usable * 0.50, max(raw_base_ms, base_ms) * 2.40)
+
         target_ms = base_ms
         last_best = init_best if init_v >= 64 else -1
         flips = 0
         # Minimum verification window (32% of base_ms, >=45ms) prevents premature reused-tree blunders!
-        sp_tol_ms = max(45.0, self.sp_min_frac * base_ms)
+        sp_tol_ms = min(hard_ms, max(45.0, self.sp_min_frac * base_ms)) if self.tm_smooth else max(45.0, self.sp_min_frac * base_ms)
+        kld_prev_p: list[float] | None = None
+        kld_prev_v = 0
+        kld_prev_q1 = init_q1
 
         use_async = (self.async_pipe and timed)
         first_sync_pending = (self.sync_first_batch and use_async and init_nc == 0)
@@ -558,8 +652,14 @@ class NativeUciRunner:
 
                 if adaptive and self.tm_phase_v2 and (not mlh_resolved) and nc > 0:
                     mlh_resolved = True
-                    base_ms, hard_ms = self._calc_phase_v2_budget(usable, inc, root_pc, mlh)
-                    sp_tol_ms = max(45.0, self.sp_min_frac * base_ms)
+                    raw_base_ms, hard_ms = self._calc_phase_v2_budget(usable, inc, root_pc, mlh)
+                    if self.tm_smooth:
+                        base_ms = self._apply_tm_smooth(raw_base_ms, usable, init_v)
+                        hard_ms = min(usable * 0.50, max(raw_base_ms, base_ms) * 2.40)
+                        sp_tol_ms = min(hard_ms, max(45.0, self.sp_min_frac * base_ms))
+                    else:
+                        base_ms = raw_base_ms
+                        sp_tol_ms = max(45.0, self.sp_min_frac * base_ms)
 
                 if nc == 1 or (mate_m != 0 and root_v >= 1):
                     break
@@ -575,6 +675,28 @@ class NativeUciRunner:
                 if el_ms >= hard_ms:
                     break
 
+                new_v = max(0, root_v - init_v)
+                kld_stop = False
+                if adaptive and self.kld_min_gain > 0.0 and nc > 1 and new_v >= 6000:
+                    if kld_prev_p is None or (new_v - kld_prev_v) >= self.kld_interval:
+                        if hasattr(self.lib, "uci_get_root_visits"):
+                            knc = self.lib.uci_get_root_visits(self.eng, self.root_visits_u32, UCI_MAX_LEGAL)
+                            if knc > 1:
+                                p_now, kld_gain = compute_kld_gain(
+                                    kld_prev_p, self.root_visits_u32[:knc], new_v - kld_prev_v
+                                )
+                                if p_now is not None:
+                                    if kld_prev_p is not None and kld_gain < self.kld_min_gain:
+                                        q_drop_init = max(0.0, init_q1 - q1) if init_v >= 64 else 0.0
+                                        q_drop = max(q_drop_init, max(0.0, kld_prev_q1 - q1))
+                                        no_conflict = (q2 <= q1 + 0.015) and (not self._root_conflict(n1, n2, q1, q2))
+                                        if (flips == 0 and q_drop < 0.025 and
+                                                el_ms >= max(sp_tol_ms, 0.45 * base_ms) and no_conflict):
+                                            kld_stop = True
+                                    kld_prev_p = p_now
+                                    kld_prev_v = new_v
+                                    kld_prev_q1 = q1
+
                 if adaptive and el_ms >= sp_tol_ms and root_v >= 64:
                     ratio = n2 / max(1.0, float(n1))
                     q_gap = max(0.0, q1 - q2)
@@ -588,6 +710,9 @@ class NativeUciRunner:
                         diff += min(0.60, 4.0 * q_surprise)
                     q_comp = 0.22 if (self.tm_phase_v2 and root_pc >= 12) else 0.35
                     diff *= (1.0 - q_comp * q1 * q1)
+                    nq_conflict = self._root_conflict(n1, n2, q1, q2) if self.tm_smooth else False
+                    if nq_conflict:
+                        diff *= 1.35
                     diff = max(0.55, min(2.35, diff))
                     pace_mult = math.exp(0.20 * (self.log_pace - 1.00))
                     target_ms = min(hard_ms, base_ms * diff * pace_mult)
@@ -595,9 +720,13 @@ class NativeUciRunner:
                     if el_ms >= target_ms:
                         break
 
+                    if kld_stop:
+                        if self.telemetry:
+                            smart_pruned = 2
+                        break
+
                     # Fixed SmartPruning: never double-shrink against reused tree; require >=8000 new nodes
-                    if self.spf > 0.0:
-                        new_v = root_v - init_v
+                    if self.spf > 0.0 and not nq_conflict:
                         nps_est = max(10000.0, (new_v / max(1e-4, el_ms / 1000.0)))
                         sp_budget_ms = max(target_ms, 0.90 * base_ms)
                         rem_ms = max(0.0, sp_budget_ms - el_ms)
@@ -607,19 +736,30 @@ class NativeUciRunner:
                             if self.telemetry:
                                 smart_pruned = 1
                             break
+                elif kld_stop:
+                    if self.telemetry:
+                        smart_pruned = 2
+                    break
         finally:
             if inflight_slot >= 0:
                 self._finish_slot(inflight_slot, inflight_B)
                 inflight_slot = -1
 
         el_s = max(1e-4, time.perf_counter() - t0)
-        if timed and adaptive and base_ms > 1.0:
+        root_v = self._summary()[0]
+        if timed and adaptive and raw_base_ms > 1.0:
+            if self.tm_smooth:
+                self.reuse_ema = 0.85 * self.reuse_ema + 0.15 * min(0.75, init_v / max(1, root_v))
+                new_v_final = max(0, root_v - init_v)
+                if el_s >= 0.020 and new_v_final >= 500:
+                    cur_nps = max(10000.0, min(2000000.0, new_v_final / el_s))
+                    self.nps_ema = 0.80 * self.nps_ema + 0.20 * cur_nps
             if self.tm_phase_v2:
                 if not (root_pc >= 28 and self.move_num < 8):
-                    used_ratio = (el_s * 1000.0) / base_ms
+                    used_ratio = (el_s * 1000.0) / raw_base_ms
                     self.log_pace = max(0.3, min(2.0, self.log_pace - 0.08 * math.log(max(0.45, min(1.80, used_ratio)))))
             elif (not self.tm_open_curve or self.move_num >= 10):
-                used_ratio = (el_s * 1000.0) / base_ms
+                used_ratio = (el_s * 1000.0) / raw_base_ms
                 self.log_pace = max(0.3, min(2.0, self.log_pace - 0.12 * math.log(max(0.2, min(3.0, used_ratio)))))
         self.move_num += 1
 
@@ -627,7 +767,6 @@ class NativeUciRunner:
         out_cp = ctypes.c_int(0)
         out_depth = ctypes.c_int(1)
         self.lib.uci_get_best(self.eng, out_uci, ctypes.byref(out_cp), ctypes.byref(out_depth))
-        root_v = self._summary()[0]
         nps = int(max(1, root_v - init_v) / el_s)
         mv = out_uci.value.decode()
         print(f"info depth {out_depth.value} nodes {root_v} nps {nps} time {int(el_s*1000)} score cp {out_cp.value} pv {mv}", flush=True)
@@ -668,6 +807,8 @@ class NativeUciRunner:
                 self.lib.uci_newgame(self.eng)
                 self.log_pace = 1.00
                 self.move_num = 0
+                self.reuse_ema = 0.30
+                self.nps_ema = 160000.0
             elif cmd == "position":
                 self._ensure_ready()
                 fen = "startpos"
@@ -757,7 +898,23 @@ def main():
     ap.add_argument("--tm-open-curve", action="store_true", help="Enable opening time ramp (now default)")
     ap.add_argument("--no-tm-open-curve", action="store_true", help="Disable default opening time ramp")
     ap.add_argument("--tm-phase-v2", action="store_true", help="Opt-in phase/MLH-aware TM v2 (default OFF)")
+    ap.add_argument("--puct-v-scale", type=float, default=0.0, help="Variance-aware PUCT scale (0=OFF)")
+    ap.add_argument("--puct-v-prior-w", type=float, default=2.0, help="Variance-aware PUCT prior weight")
+    ap.add_argument("--tm-smooth", action="store_true", help="Opt-in Lc0 Smooth reuse-compensated TM + N-vs-Q conflict extension (default OFF)")
+    ap.add_argument("--kld-min-gain", type=float, default=0.0, help="Opt-in Lc0 KLDGain quiet-position early stopping min gain (0=OFF)")
+    ap.add_argument("--kld-interval", type=int, default=1500, help="KLDGain visit check interval")
+    ap.add_argument("--prior-damp-beta", type=float, default=0.0, help="Opt-in Tilps/lc0 prior_damp_blunder beta (0=OFF; Lc0 default 8.0)")
+    ap.add_argument("--prior-damp-margin", type=float, default=0.08, help="prior_damp_blunder Q dead-zone margin below visit leader")
+    ap.add_argument("--prior-damp-min-visits", type=int, default=8, help="prior_damp_blunder min visits gate")
+    ap.add_argument("--prior-damp-ramp-k", type=float, default=24.0, help="prior_damp_blunder maturity ramp half-saturation visits")
+    ap.add_argument("--prior-damp-floor", type=float, default=0.05, help="prior_damp_blunder minimum prior multiplier floor")
+    ap.add_argument("--fresh-visit-readout", action="store_true", help="Enable Tilps/lc0 fresh_visit_readout with Lc0 defaults (min_share=0.65)")
+    ap.add_argument("--fresh-ro-min-share", type=float, default=0.0, help="fresh_visit_readout min challenger fresh share (0=OFF unless --fresh-visit-readout)")
+    ap.add_argument("--fresh-ro-max-leader-share", type=float, default=0.10, help="fresh_visit_readout max stale-leader fresh share")
+    ap.add_argument("--fresh-ro-min-q-margin", type=float, default=0.015, help="fresh_visit_readout min Q advantage over stale leader")
+    ap.add_argument("--fresh-ro-min-nodes", type=int, default=64, help="fresh_visit_readout min fresh visits on move and challenger")
     args = ap.parse_args()
+    fresh_ro_min_share = args.fresh_ro_min_share if args.fresh_ro_min_share > 0.0 else (0.65 if args.fresh_visit_readout else 0.0)
     runner = NativeUciRunner(
         args.ckpt, use_ema=(not args.latest), minibatch=args.minibatch,
         pst=args.pst, vst=args.vst, cpuct=args.cpuct, cpuct_root=args.cpuct_root,
@@ -774,6 +931,15 @@ def main():
         tm_phase_v2=args.tm_phase_v2,
         lib_path=args.lib_path, vl_q=args.vl_q, pst_root=args.pst_root,
         sync_first_batch=args.sync_first_batch,
+        puct_v_scale=args.puct_v_scale, puct_v_prior_w=args.puct_v_prior_w,
+        tm_smooth=args.tm_smooth, kld_min_gain=args.kld_min_gain, kld_interval=args.kld_interval,
+        prior_damp_beta=args.prior_damp_beta, prior_damp_margin=args.prior_damp_margin,
+        prior_damp_min_visits=args.prior_damp_min_visits, prior_damp_ramp_k=args.prior_damp_ramp_k,
+        prior_damp_floor=args.prior_damp_floor,
+        fresh_ro_min_share=fresh_ro_min_share,
+        fresh_ro_max_leader_share=args.fresh_ro_max_leader_share,
+        fresh_ro_min_q_margin=args.fresh_ro_min_q_margin,
+        fresh_ro_min_nodes=args.fresh_ro_min_nodes,
     )
     runner.run_uci()
 
