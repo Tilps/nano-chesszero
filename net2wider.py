@@ -254,7 +254,7 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
 
     # 8. Aux heads
     _pad_linear(dst.fut_head, src.fut_head, init_new_out=0.0)
-    for attr in ("cq_q", "cq_k", "opp_q", "opp_k"):
+    for attr in ("cq_q", "cq_k", "opp_q", "opp_k", "opt_pol_q", "opt_pol_k"):
         if hasattr(dst, attr) and hasattr(src, attr):
             _pad_linear(getattr(dst, attr), getattr(src, attr), init_new_out=0.0)
     for attr in ("tac_head", "fut2_head", "tac2_head"):

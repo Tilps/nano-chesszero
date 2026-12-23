@@ -60,13 +60,15 @@ class MuonAdamW:
         cautious_wd: bool = False,
         val_fc_muon: bool = False,
         polar_express: bool = False,
+        normuon: bool = False,
+        normuon_beta2: float = 0.95,
     ):
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
         adam_val_decay: List[torch.nn.Parameter] = []
         adam_nodecay: List[torch.nn.Parameter] = []
 
-        head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "val_proj", "policy_head", "tac_head")
+        head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "opt_pol_", "val_proj", "policy_head", "tac_head")
         if not val_fc_muon:
             head_keys = head_keys + ("val_fc",)
 
@@ -95,6 +97,8 @@ class MuonAdamW:
         self.ns_steps = ns_steps
         self.cautious_wd = cautious_wd
         self.polar_express = polar_express
+        self.normuon = normuon
+        self.normuon_beta2 = float(normuon_beta2)
         self.bufs = [torch.zeros_like(p) for p in muon_params]
 
         # Group Muon parameters by their flattened 2D shape (rows, cols) for single-launch batched bmm!
@@ -108,6 +112,15 @@ class MuonAdamW:
         for (r, c), idxs in groups.items():
             aspect = math.sqrt(max(1.0, r / c))
             self.shape_groups.append((r, c, r > c, aspect, idxs))
+
+        self.normuon_v_rows = (
+            [
+                torch.ones((len(idxs), r, 1), dtype=torch.float32, device=muon_params[idxs[0]].device)
+                for r, c, _, _, idxs in self.shape_groups
+            ]
+            if normuon
+            else None
+        )
 
         adam_groups = [
             {"params": adam_decay, "weight_decay": weight_decay},
@@ -147,7 +160,7 @@ class MuonAdamW:
         wd = self.weight_decay_muon
         mom = self.momentum
 
-        for r, c, transposed, aspect, idxs in self.shape_groups:
+        for g_idx, (r, c, transposed, aspect, idxs) in enumerate(self.shape_groups):
             ps = [self.muon_params[i] for i in idxs]
             gs = [p.grad for p in ps]
             if gs[0] is None:
@@ -171,7 +184,18 @@ class MuonAdamW:
             X = _polar_express5_batched(X) if self.polar_express else _ns5_batched(X)
             if transposed:
                 X = X.transpose(1, 2)
-            X = X.to(ps[0].dtype)
+            if self.normuon:
+                v_row = self.normuon_v_rows[g_idx]
+                o_f = X.float()
+                orig_norm = o_f.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1e-8)
+                v_row.mul_(self.normuon_beta2).add_(
+                    o_f.pow(2).mean(dim=-1, keepdim=True), alpha=1.0 - self.normuon_beta2
+                )
+                o_norm = o_f * torch.rsqrt(v_row + 1e-10)
+                new_norm = o_norm.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp_min(1e-8)
+                X = (o_norm * (orig_norm / new_norm)).to(ps[0].dtype)
+            else:
+                X = X.to(ps[0].dtype)
 
             # Apply decoupled weight decay (or Cautious WD where update & WD agree) + orthogonalized update
             updates = [X[k].reshape_as(ps[k]) for k in range(len(ps))]

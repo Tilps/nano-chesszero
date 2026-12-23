@@ -733,6 +733,8 @@ def compute_loss(
     pol_weight: float = 1.0,
     hl_gauss_weight: float = 0.40,
     hl_edges: torch.Tensor | None = None,
+    opt_pol_weight: float = 0.25,
+    opt_pol_thresh: float = 0.15,
 ):
     # 1. Policy soft cross-entropy
     log_p = F.log_softmax(out["pol"].float(), dim=-1)
@@ -833,6 +835,17 @@ def compute_loss(
             loss_hl = -(p * F.log_softmax(out["hl_val"].float(), dim=-1)).sum(dim=-1).mean()
             total = total + hl_gauss_weight * loss_hl
 
+        if "opt_pol" in out and opt_pol_weight > 0.0:
+            with torch.no_grad():
+                p_wdl = F.softmax(out["wdl"].float(), dim=-1)
+                z_stm = wdl_target[:, 0] - wdl_target[:, 2]
+                q_net_stm = p_wdl[:, 0] - p_wdl[:, 2]
+                opt_mask = ((z_stm - q_net_stm) > opt_pol_thresh).float() * has_policy.float()
+            opt_log_p = F.log_softmax(out["opt_pol"].float(), dim=-1)
+            opt_ce = -(pol_prob * opt_log_p.gather(1, pol_idx)).sum(dim=-1)
+            loss_opt_pol = (opt_ce * opt_mask).sum() / opt_mask.sum().clamp_min(1.0)
+            total = total + opt_pol_weight * loss_opt_pol
+
     return total, torch.stack([
         total.detach(), loss_pol.detach(), loss_wdl.detach(), loss_mlh.detach(),
         loss_qaux.detach(), loss_fut.detach(), loss_cq.detach(), loss_tac.detach(),
@@ -863,7 +876,11 @@ def main():
     ap.add_argument("--tac2-aux", action="store_true", help="Predict 6 pure-rules multi-attack/hanging planes as aux head (0ms eval cost)")
     ap.add_argument("--hl-gauss", action="store_true", help="Train 31-bin HL-Gauss categorical value aux head (0ms eval cost, default OFF)")
     ap.add_argument("--hl-gauss-weight", type=float, default=0.40, help="Loss weight for 31-bin HL-Gauss value aux head")
+    ap.add_argument("--opt-pol-aux", action="store_true", help="Train KataGo/Lc0 optimistic policy aux head (0ms eval cost, default OFF)")
+    ap.add_argument("--opt-pol-weight", type=float, default=0.25, help="Loss weight for optimistic policy aux head")
+    ap.add_argument("--opt-pol-thresh", type=float, default=0.15, help="Advantage threshold (z - Q_net) for optimistic policy aux head")
     ap.add_argument("--global-stem", action="store_true", help="Enable Lc0 BT3/BT4 global-context board embedding stem (default OFF)")
+    ap.add_argument("--unrect-conv", action="store_true", help="Unrectified conv residual highway in GlobalPoolSEResBlock (default OFF)")
     ap.add_argument("--x0-skips", action="store_true", help="Enable modded-nanogpt x0/U-Net conv skips + ResFormer value residual (default OFF)")
     ap.add_argument("--relu2-ffn", action="store_true", help="Replace SwiGLU with iso-parameter ReLU^2 MLP in ChessAttnBlock (default OFF)")
     ap.add_argument("--pol-softcap", type=float, default=0.0, help="Policy logit softcap (0.0=OFF, e.g. 15.0)")
@@ -928,6 +945,7 @@ def main():
     ap.add_argument("--val-fc-muon", action="store_true", help="Optimize val_fc.weight with Muon instead of AdamW (default OFF)")
     ap.add_argument("--cwd", action="store_true", help="Enable Cautious Weight Decay in MuonAdamW (default OFF)")
     ap.add_argument("--polar-express", action="store_true", help="Use 5-step Polar Express minimax orthogonalization in MuonAdamW (default OFF)")
+    ap.add_argument("--normuon", action="store_true", help="Enable NorMuon row-wise neuron normalization in MuonAdamW (default OFF)")
     ap.add_argument("--muon-mom-warmup", type=int, default=0, help="Warm Muon momentum 0.85->0.95 over N steps from start & post-growth (0=OFF)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--wd-adam", type=float, default=1e-4, help="Decoupled weight decay for AdamW parameter groups")
@@ -979,6 +997,10 @@ def main():
         if ckpt_softcap > 0.0 and args.pol_softcap == 0.0:
             print(f"[RESUME] Adopting checkpoint pol_softcap={ckpt_softcap}", flush=True)
             args.pol_softcap = ckpt_softcap
+        ckpt_unrect = bool(resume_ckpt.get("unrect_conv", ckpt_args.get("unrect_conv", False)))
+        if ckpt_unrect and not args.unrect_conv:
+            print("[RESUME] Adopting checkpoint unrect_conv=True", flush=True)
+            args.unrect_conv = True
     (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
 
     is_nhwc = args.arch.startswith("hybrid")
@@ -987,7 +1009,8 @@ def main():
                         use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
                         use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
                         x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn,
-                        pol_softcap=args.pol_softcap).cuda()
+                        pol_softcap=args.pol_softcap, unrect_conv=args.unrect_conv,
+                        use_opt_pol_aux=args.opt_pol_aux).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
     ema_model = copy.deepcopy(model).eval()
@@ -1070,6 +1093,7 @@ def main():
                 cautious_wd=args.cwd,
                 val_fc_muon=args.val_fc_muon,
                 polar_express=args.polar_express,
+                normuon=args.normuon,
             )
         else:
             if args.val_wd > 0.0:
@@ -1400,6 +1424,7 @@ def main():
                     use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
                     use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
                     x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
+                    unrect_conv=args.unrect_conv, use_opt_pol_aux=args.opt_pol_aux,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -1526,6 +1551,8 @@ def main():
                         pol_weight=args.pol_weight,
                         hl_gauss_weight=args.hl_gauss_weight,
                         hl_edges=hl_edges,
+                        opt_pol_weight=args.opt_pol_weight,
+                        opt_pol_thresh=args.opt_pol_thresh,
                     )
                     loss.backward()
                     gn = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
@@ -1717,6 +1744,7 @@ def main():
                 torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
                             "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips),
                             "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
+                            "unrect_conv": bool(args.unrect_conv),
                             "args": vars(args)},
                            run_dir / f"ckpt_{mins:02d}m.pt")
                 print(f"[CKPT] saved ckpt_{mins:02d}m.pt at t={now-t_start:.1f}s", flush=True)
@@ -1729,6 +1757,7 @@ def main():
         torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
                     "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips),
                     "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
+                    "unrect_conv": bool(args.unrect_conv),
                     "args": vars(args)},
                    run_dir / "final.pt")
         if args.in_c == 34 and not args.tac_aux:
