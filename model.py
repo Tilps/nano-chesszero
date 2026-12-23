@@ -754,6 +754,20 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=3, n_attn=3, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_3c128_2a160":
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=3, n_attn=2, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_3c128_4a160":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=3, n_attn=4, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_2c128_4a160":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=2, n_attn=4, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_2c128_3a160":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=2, n_attn=3, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_1c128_4a160":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=1, n_attn=4, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_0c128_5a160":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=0, n_attn=5, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_2c128_3a192":
+        return HybridConvAttnNet(c=192, c_conv=128, n_conv=2, n_attn=3, heads=6, ffn=384, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_2c128_4a192":
+        return HybridConvAttnNet(c=192, c_conv=128, n_conv=2, n_attn=4, heads=6, ffn=384, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_4c128_2a192":
         return HybridConvAttnNet(c=192, c_conv=128, n_conv=4, n_attn=2, heads=6, ffn=384, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_6c112_2a160":
