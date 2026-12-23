@@ -359,11 +359,21 @@ class NativeUciRunner:
         self.h_mlh = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)]
         self.h_err = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)] if self.need_err else None
 
+        self.h_b_ptr = [t.data_ptr() for t in self.h_b]
+        self.h_li_ptr = [t.data_ptr() for t in self.h_li]
+        self.h_lc_ptr = [t.data_ptr() for t in self.h_lc]
+        self.h_lp_ptr = [t.data_ptr() for t in self.h_lp]
+        self.h_wdl_ptr = [t.data_ptr() for t in self.h_wdl]
+        self.h_mlh_ptr = [t.data_ptr() for t in self.h_mlh]
+        self.h_err_ptr = [t.data_ptr() for t in self.h_err] if self.h_err is not None else [0, 0]
+
         self.d_b = [torch.empty((mb, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
         self.d_li = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
         self.d_lc = [torch.empty((mb,), dtype=torch.uint16, device="cuda") for _ in range(2)]
 
         self.graphs = [None, None]
+        # Chunk D2H policy copies to <=64 rows (~55.8 KB) when mb > 96 to stay on CUDA's fast DMA path (-71us/batch at B=128!)
+        lp_chunk = 64 if mb > 96 else mb
         with torch.cuda.stream(self.stream), torch.no_grad():
             for s in range(2):
                 self.h_b[s].zero_()
@@ -384,13 +394,17 @@ class NativeUciRunner:
                         self.d_lc[s].copy_(self.h_lc[s], non_blocking=True)
                         if self.need_err:
                             lp, wdl, mlh, err_sig = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
-                            self.h_lp[s].copy_(lp, non_blocking=True)
+                            for off in range(0, mb, lp_chunk):
+                                end = min(mb, off + lp_chunk)
+                                self.h_lp[s][off:end].copy_(lp[off:end], non_blocking=True)
                             self.h_wdl[s].copy_(wdl, non_blocking=True)
                             self.h_mlh[s].copy_(mlh, non_blocking=True)
                             self.h_err[s].copy_(err_sig, non_blocking=True)
                         else:
                             lp, wdl, mlh = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
-                            self.h_lp[s].copy_(lp, non_blocking=True)
+                            for off in range(0, mb, lp_chunk):
+                                end = min(mb, off + lp_chunk)
+                                self.h_lp[s][off:end].copy_(lp[off:end], non_blocking=True)
                             self.h_wdl[s].copy_(wdl, non_blocking=True)
                             self.h_mlh[s].copy_(mlh, non_blocking=True)
                     self.graphs[s] = g
@@ -438,11 +452,10 @@ class NativeUciRunner:
     def _launch_gpu(self, slot: int, B: int):
         g = self.graphs[slot]
         if g is not None:
-            with torch.cuda.stream(self.stream):
-                g.replay()
-                self.events[slot].record(self.stream)
+            g.replay()
+            self.events[slot].record(self.stream)
             return
-        with torch.cuda.stream(self.stream), torch.no_grad():
+        with torch.no_grad():
             self.d_b[slot].copy_(self.h_b[slot], non_blocking=True)
             self.d_li[slot].copy_(self.h_li[slot], non_blocking=True)
             self.d_lc[slot].copy_(self.h_lc[slot], non_blocking=True)
@@ -460,7 +473,7 @@ class NativeUciRunner:
             self.events[slot].record(self.stream)
 
     def _err_ptr(self, slot: int) -> int:
-        return self.h_err[slot].data_ptr() if self.h_err is not None else 0
+        return self.h_err_ptr[slot]
 
     def _finish_slot(self, slot: int, B: int):
         if self.telemetry:
@@ -469,8 +482,8 @@ class NativeUciRunner:
             tw1 = time.perf_counter()
             self.lib.uci_scatter_batch(
                 self.eng, slot, B,
-                self.h_lp[slot].data_ptr(), self.h_wdl[slot].data_ptr(),
-                self.h_mlh[slot].data_ptr(), self._err_ptr(slot),
+                self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
+                self.h_mlh_ptr[slot], self.h_err_ptr[slot],
             )
             tw2 = time.perf_counter()
             self._t_gpuw += (tw1 - tw0)
@@ -479,8 +492,8 @@ class NativeUciRunner:
         self.events[slot].synchronize()
         self.lib.uci_scatter_batch(
             self.eng, slot, B,
-            self.h_lp[slot].data_ptr(), self.h_wdl[slot].data_ptr(),
-            self.h_mlh[slot].data_ptr(), self._err_ptr(slot),
+            self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
+            self.h_mlh_ptr[slot], self.h_err_ptr[slot],
         )
 
     def _summary(self):
@@ -610,7 +623,23 @@ class NativeUciRunner:
         inflight_B = 0
         cur_slot = 0
 
-        try:
+        h_b_ptr = self.h_b_ptr
+        h_li_ptr = self.h_li_ptr
+        h_lc_ptr = self.h_lc_ptr
+        h_lp_ptr = self.h_lp_ptr
+        h_wdl_ptr = self.h_wdl_ptr
+        h_mlh_ptr = self.h_mlh_ptr
+        h_err_ptr = self.h_err_ptr
+        gather_fn = self.lib.uci_gather_batch
+        scatter_fn = self.lib.uci_scatter_batch
+        eng = self.eng
+        graphs = self.graphs
+        events = self.events
+        stream = self.stream
+        tel = self.telemetry
+
+        with torch.cuda.stream(stream):
+          try:
             # Instant exit if reused root is already expanded & guarded with forced single move or proven mate
             instant_done = (init_nc == 1) or (init_mate != 0 and init_v >= 1)
             while not instant_done:
@@ -625,30 +654,33 @@ class NativeUciRunner:
                 else:
                     batch_lim = self.mb
 
-                if self.telemetry:
+                if tel:
                     tg0 = time.perf_counter()
-                B = self.lib.uci_gather_batch(
-                    self.eng, cur_slot, batch_lim,
-                    self.h_b[cur_slot].data_ptr(), self.h_li[cur_slot].data_ptr(), self.h_lc[cur_slot].data_ptr(),
-                )
-                if self.telemetry:
+                B = gather_fn(eng, cur_slot, batch_lim, h_b_ptr[cur_slot], h_li_ptr[cur_slot], h_lc_ptr[cur_slot])
+                if tel:
                     self._t_gath += (time.perf_counter() - tg0)
 
                 if first_sync_pending:
                     first_sync_pending = False
                     if B > 0:
-                        self._launch_gpu(cur_slot, B)
+                        g = graphs[cur_slot]
+                        if g is not None:
+                            g.replay()
+                            events[cur_slot].record(stream)
+                        else:
+                            self._launch_gpu(cur_slot, B)
                         self._finish_slot(cur_slot, B)
                         cur_slot ^= 1
                     else:
-                        self.lib.uci_scatter_batch(
-                            self.eng, cur_slot, 0,
-                            self.h_lp[cur_slot].data_ptr(), self.h_wdl[cur_slot].data_ptr(),
-                            self.h_mlh[cur_slot].data_ptr(), self._err_ptr(cur_slot),
-                        )
+                        scatter_fn(eng, cur_slot, 0, h_lp_ptr[cur_slot], h_wdl_ptr[cur_slot], h_mlh_ptr[cur_slot], h_err_ptr[cur_slot])
                 elif use_async:
                     if B > 0:
-                        self._launch_gpu(cur_slot, B)
+                        g = graphs[cur_slot]
+                        if g is not None:
+                            g.replay()
+                            events[cur_slot].record(stream)
+                        else:
+                            self._launch_gpu(cur_slot, B)
                     if inflight_slot >= 0:
                         self._finish_slot(inflight_slot, inflight_B)
                         inflight_slot = -1
@@ -658,21 +690,18 @@ class NativeUciRunner:
                         inflight_B = B
                         cur_slot ^= 1
                     else:
-                        self.lib.uci_scatter_batch(
-                            self.eng, cur_slot, 0,
-                            self.h_lp[cur_slot].data_ptr(), self.h_wdl[cur_slot].data_ptr(),
-                            self.h_mlh[cur_slot].data_ptr(), self._err_ptr(cur_slot),
-                        )
+                        scatter_fn(eng, cur_slot, 0, h_lp_ptr[cur_slot], h_wdl_ptr[cur_slot], h_mlh_ptr[cur_slot], h_err_ptr[cur_slot])
                 else:
                     if B > 0:
-                        self._launch_gpu(0, B)
+                        g = graphs[0]
+                        if g is not None:
+                            g.replay()
+                            events[0].record(stream)
+                        else:
+                            self._launch_gpu(0, B)
                         self._finish_slot(0, B)
                     else:
-                        self.lib.uci_scatter_batch(
-                            self.eng, 0, 0,
-                            self.h_lp[0].data_ptr(), self.h_wdl[0].data_ptr(),
-                            self.h_mlh[0].data_ptr(), self._err_ptr(0),
-                        )
+                        scatter_fn(eng, 0, 0, h_lp_ptr[0], h_wdl_ptr[0], h_mlh_ptr[0], h_err_ptr[0])
 
                 el_ms = (time.perf_counter() - t0) * 1000.0
                 root_v, n1, n2, q1, q2, d1, mlh, best_m, nc, mate_m = self._summary()
@@ -767,7 +796,7 @@ class NativeUciRunner:
                     if self.telemetry:
                         smart_pruned = 2
                     break
-        finally:
+          finally:
             if inflight_slot >= 0:
                 self._finish_slot(inflight_slot, inflight_B)
                 inflight_slot = -1

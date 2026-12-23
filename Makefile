@@ -1,5 +1,5 @@
 CXX ?= $(shell command -v g++-14 >/dev/null 2>&1 && echo g++-14 || echo g++)
-CXXFLAGS = -O3 -march=native -std=c++20 -fopenmp
+CXXFLAGS = -O3 -march=native -std=c++20 -fopenmp -fno-math-errno -fno-trapping-math -flto=auto
 
 .PHONY: all data test clean
 

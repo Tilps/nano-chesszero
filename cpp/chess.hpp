@@ -486,50 +486,43 @@ struct Board {
       }
     }
 
-    // 3. Pawns
-    uint64_t pawns = pc[us][PAWN];
+    // 3. Pawns (bulk bitboard generation for unpinned non-promoting pawns; per-pawn fallback for pinned/promo)
+    const uint64_t all_pawns = pc[us][PAWN];
     const int up = (us == WHITE) ? 8 : -8;
     const uint64_t promo_rank = (us == WHITE) ? 0x00FF000000000000ULL : 0x000000000000FF00ULL;
     const uint64_t start_rank = (us == WHITE) ? 0x000000000000FF00ULL : 0x00FF000000000000ULL;
-    uint64_t empty = ~all;
+    const uint64_t empty = ~all;
 
-    auto emit_pawn = [&](int f, int to, bool is_promo) {
-      if (is_promo) {
-        out[cnt++] = Move::make(f, to, MT_PROMO, 3); // Q
-        out[cnt++] = Move::make(f, to, MT_PROMO, 2); // R
-        out[cnt++] = Move::make(f, to, MT_PROMO, 1); // B
-        out[cnt++] = Move::make(f, to, MT_PROMO, 0); // N
+    const uint64_t fast_pawns = all_pawns & ~pinned & ~promo_rank;
+    if (fast_pawns) {
+      if (us == WHITE) {
+        uint64_t p1 = (fast_pawns << 8) & empty;
+        uint64_t p2 = ((p1 & 0x0000000000FF0000ULL) << 8) & empty & check_mask;
+        p1 &= check_mask;
+        while (p1) { int to = std::countr_zero(p1); p1 &= p1 - 1; out[cnt++] = Move::make(to - 8, to); }
+        while (p2) { int to = std::countr_zero(p2); p2 &= p2 - 1; out[cnt++] = Move::make(to - 16, to); }
+        uint64_t cL = ((fast_pawns & ~0x0101010101010101ULL) << 7) & their_occ & check_mask;
+        uint64_t cR = ((fast_pawns & ~0x8080808080808080ULL) << 9) & their_occ & check_mask;
+        while (cL) { int to = std::countr_zero(cL); cL &= cL - 1; out[cnt++] = Move::make(to - 7, to); }
+        while (cR) { int to = std::countr_zero(cR); cR &= cR - 1; out[cnt++] = Move::make(to - 9, to); }
       } else {
-        out[cnt++] = Move::make(f, to);
+        uint64_t p1 = (fast_pawns >> 8) & empty;
+        uint64_t p2 = ((p1 & 0x0000FF0000000000ULL) >> 8) & empty & check_mask;
+        p1 &= check_mask;
+        while (p1) { int to = std::countr_zero(p1); p1 &= p1 - 1; out[cnt++] = Move::make(to + 8, to); }
+        while (p2) { int to = std::countr_zero(p2); p2 &= p2 - 1; out[cnt++] = Move::make(to + 16, to); }
+        uint64_t cL = ((fast_pawns & ~0x0101010101010101ULL) >> 9) & their_occ & check_mask;
+        uint64_t cR = ((fast_pawns & ~0x8080808080808080ULL) >> 7) & their_occ & check_mask;
+        while (cL) { int to = std::countr_zero(cL); cL &= cL - 1; out[cnt++] = Move::make(to + 9, to); }
+        while (cR) { int to = std::countr_zero(cR); cR &= cR - 1; out[cnt++] = Move::make(to + 7, to); }
       }
-    };
+    }
 
-    while (pawns) {
-      int sq = std::countr_zero(pawns);
-      pawns &= pawns - 1;
-      uint64_t pin_ray = (pinned & (1ULL << sq)) ? t.line_bb[ksq][sq] : ~0ULL;
-      bool is_p = ((1ULL << sq) & promo_rank) != 0;
-
-      // Single & double push
-      int to1 = sq + up;
-      if (empty & (1ULL << to1)) {
-        if ((check_mask & pin_ray) & (1ULL << to1)) emit_pawn(sq, to1, is_p);
-        if ((1ULL << sq) & start_rank) {
-          int to2 = to1 + up;
-          if ((empty & (1ULL << to2)) && ((check_mask & pin_ray) & (1ULL << to2))) {
-            out[cnt++] = Move::make(sq, to2);
-          }
-        }
-      }
-      // Captures
-      uint64_t caps = t.pawn_att[us][sq] & their_occ & check_mask & pin_ray;
-      while (caps) {
-        int to = std::countr_zero(caps);
-        caps &= caps - 1;
-        emit_pawn(sq, to, is_p);
-      }
-      // En passant (verify full legality due to horizontal pin edge case!)
-      if (ep_sq >= 0 && (t.pawn_att[us][sq] & (1ULL << ep_sq))) {
+    if (__builtin_expect(ep_sq >= 0, 0)) {
+      uint64_t ep_cand = t.pawn_att[them][ep_sq] & all_pawns;
+      while (ep_cand) {
+        int sq = std::countr_zero(ep_cand);
+        ep_cand &= ep_cand - 1;
         int cap_sq = ep_sq - up;
         uint64_t new_occ = (all ^ (1ULL << sq) ^ (1ULL << cap_sq)) | (1ULL << ep_sq);
         uint64_t their_b = pc[them][BISHOP] | pc[them][QUEEN];
@@ -540,6 +533,43 @@ struct Board {
             !(t.knight_att[ksq] & pc[them][KNIGHT]) &&
             !(t.pawn_att[us][ksq] & their_p)) {
           out[cnt++] = Move::make(sq, ep_sq, MT_EP);
+        }
+      }
+    }
+
+    uint64_t pawns = all_pawns & (pinned | promo_rank);
+    if (__builtin_expect(pawns != 0, 0)) {
+      auto emit_pawn = [&](int f, int to, bool is_promo) {
+        if (is_promo) {
+          out[cnt++] = Move::make(f, to, MT_PROMO, 3); // Q
+          out[cnt++] = Move::make(f, to, MT_PROMO, 2); // R
+          out[cnt++] = Move::make(f, to, MT_PROMO, 1); // B
+          out[cnt++] = Move::make(f, to, MT_PROMO, 0); // N
+        } else {
+          out[cnt++] = Move::make(f, to);
+        }
+      };
+      while (pawns) {
+        int sq = std::countr_zero(pawns);
+        pawns &= pawns - 1;
+        uint64_t pin_ray = (pinned & (1ULL << sq)) ? t.line_bb[ksq][sq] : ~0ULL;
+        bool is_p = ((1ULL << sq) & promo_rank) != 0;
+
+        int to1 = sq + up;
+        if (empty & (1ULL << to1)) {
+          if ((check_mask & pin_ray) & (1ULL << to1)) emit_pawn(sq, to1, is_p);
+          if ((1ULL << sq) & start_rank) {
+            int to2 = to1 + up;
+            if ((empty & (1ULL << to2)) && ((check_mask & pin_ray) & (1ULL << to2))) {
+              out[cnt++] = Move::make(sq, to2);
+            }
+          }
+        }
+        uint64_t caps = t.pawn_att[us][sq] & their_occ & check_mask & pin_ray;
+        while (caps) {
+          int to = std::countr_zero(caps);
+          caps &= caps - 1;
+          emit_pawn(sq, to, is_p);
         }
       }
     }
@@ -557,30 +587,52 @@ struct Board {
       }
     }
 
-    // 5. Bishops, Rooks, Queens
+    // 5. Bishops, Rooks, Queens (fast branch-free loop when no pieces are pinned!)
     uint64_t bishops = pc[us][BISHOP] | pc[us][QUEEN];
-    while (bishops) {
-      int sq = std::countr_zero(bishops);
-      bishops &= bishops - 1;
-      uint64_t m = t.bishop_att(sq, all) & target_mask;
-      if (pinned & (1ULL << sq)) m &= t.line_bb[ksq][sq];
-      while (m) {
-        int to = std::countr_zero(m);
-        m &= m - 1;
-        out[cnt++] = Move::make(sq, to);
-      }
-    }
-
     uint64_t rooks = pc[us][ROOK] | pc[us][QUEEN];
-    while (rooks) {
-      int sq = std::countr_zero(rooks);
-      rooks &= rooks - 1;
-      uint64_t m = t.rook_att(sq, all) & target_mask;
-      if (pinned & (1ULL << sq)) m &= t.line_bb[ksq][sq];
-      while (m) {
-        int to = std::countr_zero(m);
-        m &= m - 1;
-        out[cnt++] = Move::make(sq, to);
+    if (__builtin_expect(pinned == 0, 1)) {
+      while (bishops) {
+        int sq = std::countr_zero(bishops);
+        bishops &= bishops - 1;
+        uint64_t m = t.bishop_att(sq, all) & target_mask;
+        while (m) {
+          int to = std::countr_zero(m);
+          m &= m - 1;
+          out[cnt++] = Move::make(sq, to);
+        }
+      }
+      while (rooks) {
+        int sq = std::countr_zero(rooks);
+        rooks &= rooks - 1;
+        uint64_t m = t.rook_att(sq, all) & target_mask;
+        while (m) {
+          int to = std::countr_zero(m);
+          m &= m - 1;
+          out[cnt++] = Move::make(sq, to);
+        }
+      }
+    } else {
+      while (bishops) {
+        int sq = std::countr_zero(bishops);
+        bishops &= bishops - 1;
+        uint64_t m = t.bishop_att(sq, all) & target_mask;
+        if (pinned & (1ULL << sq)) m &= t.line_bb[ksq][sq];
+        while (m) {
+          int to = std::countr_zero(m);
+          m &= m - 1;
+          out[cnt++] = Move::make(sq, to);
+        }
+      }
+      while (rooks) {
+        int sq = std::countr_zero(rooks);
+        rooks &= rooks - 1;
+        uint64_t m = t.rook_att(sq, all) & target_mask;
+        if (pinned & (1ULL << sq)) m &= t.line_bb[ksq][sq];
+        while (m) {
+          int to = std::countr_zero(m);
+          m &= m - 1;
+          out[cnt++] = Move::make(sq, to);
+        }
       }
     }
 
@@ -704,6 +756,116 @@ struct Board {
     return pinned;
   }
 
+  // Fast exact check: does STM have at least one strictly legal move? (Early-exits on first move found!)
+  bool has_any_legal_move() const {
+    const auto& t = T();
+    const Color us = stm;
+    const Color them = static_cast<Color>(us ^ 1);
+    const int ksq = std::countr_zero(pc[us][KING]);
+    const uint64_t our_occ = occ[us];
+    const uint64_t their_occ = occ[them];
+    const uint64_t all = all_occ;
+
+    // 1. King moves first (fastest & most common check evasion!)
+    uint64_t occ_no_k = all ^ (1ULL << ksq);
+    uint64_t kmoves = t.king_att[ksq] & ~our_occ;
+    while (kmoves) {
+      int to = std::countr_zero(kmoves);
+      kmoves &= kmoves - 1;
+      if (!is_sq_attacked(to, them, occ_no_k)) return true;
+    }
+
+    // 2. Checkers & double check
+    uint64_t checkers =
+        (t.pawn_att[us][ksq] & pc[them][PAWN]) |
+        (t.knight_att[ksq] & pc[them][KNIGHT]) |
+        (t.bishop_att(ksq, all) & (pc[them][BISHOP] | pc[them][QUEEN])) |
+        (t.rook_att(ksq, all) & (pc[them][ROOK] | pc[them][QUEEN]));
+    if (checkers & (checkers - 1)) return false;
+
+    uint64_t target_mask = ~our_occ;
+    uint64_t check_mask = ~0ULL;
+    if (checkers) {
+      int csq = std::countr_zero(checkers);
+      check_mask = checkers | t.between_bb[ksq][csq];
+      target_mask &= check_mask;
+    }
+
+    // 3. Pinned pieces
+    uint64_t pinned = 0;
+    uint64_t snipers =
+        (t.rook_att(ksq, their_occ) & (pc[them][ROOK] | pc[them][QUEEN])) |
+        (t.bishop_att(ksq, their_occ) & (pc[them][BISHOP] | pc[them][QUEEN]));
+    while (snipers) {
+      int ssq = std::countr_zero(snipers);
+      snipers &= snipers - 1;
+      uint64_t b = t.between_bb[ksq][ssq] & our_occ;
+      if (b && !(b & (b - 1))) pinned |= b;
+    }
+
+    // 4. Knights (unpinned only)
+    uint64_t knights = pc[us][KNIGHT] & ~pinned;
+    while (knights) {
+      int sq = std::countr_zero(knights);
+      knights &= knights - 1;
+      if (t.knight_att[sq] & target_mask) return true;
+    }
+
+    // 5. Bishops & Queens (diagonal)
+    uint64_t bishops = pc[us][BISHOP] | pc[us][QUEEN];
+    while (bishops) {
+      int sq = std::countr_zero(bishops);
+      bishops &= bishops - 1;
+      uint64_t m = t.bishop_att(sq, all) & target_mask;
+      if (pinned & (1ULL << sq)) m &= t.line_bb[ksq][sq];
+      if (m) return true;
+    }
+
+    // 6. Rooks & Queens (orthogonal)
+    uint64_t rooks = pc[us][ROOK] | pc[us][QUEEN];
+    while (rooks) {
+      int sq = std::countr_zero(rooks);
+      rooks &= rooks - 1;
+      uint64_t m = t.rook_att(sq, all) & target_mask;
+      if (pinned & (1ULL << sq)) m &= t.line_bb[ksq][sq];
+      if (m) return true;
+    }
+
+    // 7. Pawns (pushes, captures, en passant)
+    uint64_t pawns = pc[us][PAWN];
+    const int up = (us == WHITE) ? 8 : -8;
+    const uint64_t start_rank = (us == WHITE) ? 0x000000000000FF00ULL : 0x00FF000000000000ULL;
+    const uint64_t empty = ~all;
+    while (pawns) {
+      int sq = std::countr_zero(pawns);
+      pawns &= pawns - 1;
+      uint64_t pin_ray = (pinned & (1ULL << sq)) ? t.line_bb[ksq][sq] : ~0ULL;
+      int to1 = sq + up;
+      if (empty & (1ULL << to1)) {
+        if ((check_mask & pin_ray) & (1ULL << to1)) return true;
+        if ((1ULL << sq) & start_rank) {
+          int to2 = to1 + up;
+          if ((empty & (1ULL << to2)) && ((check_mask & pin_ray) & (1ULL << to2))) return true;
+        }
+      }
+      if (t.pawn_att[us][sq] & their_occ & check_mask & pin_ray) return true;
+      if (ep_sq >= 0 && (t.pawn_att[us][sq] & (1ULL << ep_sq))) {
+        int cap_sq = ep_sq - up;
+        uint64_t new_occ = (all ^ (1ULL << sq) ^ (1ULL << cap_sq)) | (1ULL << ep_sq);
+        uint64_t their_b = pc[them][BISHOP] | pc[them][QUEEN];
+        uint64_t their_r = pc[them][ROOK] | pc[them][QUEEN];
+        uint64_t their_p = pc[them][PAWN] ^ (1ULL << cap_sq);
+        if (!(t.rook_att(ksq, new_occ) & their_r) &&
+            !(t.bishop_att(ksq, new_occ) & their_b) &&
+            !(t.knight_att[ksq] & pc[them][KNIGHT]) &&
+            !(t.pawn_att[us][ksq] & their_p)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   // Fast pure-rules check: does move m deliver immediate checkmate?
   bool gives_checkmate(Move m) const {
     const auto& t = T();
@@ -730,8 +892,7 @@ struct Board {
     Board nb = *this;
     nb.make_move(m);
     if (!nb.in_check()) return false;
-    Move opp[218];
-    return nb.gen_legal(opp) == 0;
+    return !nb.has_any_legal_move();
   }
 
   // Pack current board + prev board + optional 16 exact rules-only tactical bitboards into PackedBoard

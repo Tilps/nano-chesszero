@@ -17,6 +17,7 @@
 #include <cstring>
 #include <omp.h>
 #include <string>
+#include <sys/mman.h>
 #include <type_traits>
 #include <vector>
 
@@ -51,8 +52,21 @@ class PodVec {
     if (n <= cap_) return;
     size_t new_cap = cap_ ? cap_ : 1024;
     while (new_cap < n) new_cap <<= 1;
-    T* p = static_cast<T*>(std::realloc(data_, new_cap * sizeof(T)));
-    if (!p) std::abort();
+    size_t bytes = new_cap * sizeof(T);
+    T* p = nullptr;
+    if (bytes >= (2ULL << 20)) {
+      void* vp = nullptr;
+      if (posix_memalign(&vp, 2ULL << 20, bytes) == 0 && vp) {
+        p = static_cast<T*>(vp);
+        madvise(p, bytes, MADV_HUGEPAGE);
+        if (data_ && size_ > 0) std::memcpy(p, data_, size_ * sizeof(T));
+        std::free(data_);
+      }
+    }
+    if (!p) {
+      p = static_cast<T*>(std::realloc(data_, bytes));
+      if (!p) std::abort();
+    }
     data_ = p;
     cap_ = new_cap;
   }
@@ -229,7 +243,7 @@ struct UciEngine {
   UciConfig cfg;
   PodVec<LowNode> nodes; // index 0 is dummy sentinel; valid nodes start at 1!
   PodVec<Edge> edges;
-  std::vector<DagTTEntry> dag_tt;
+  PodVec<DagTTEntry> dag_tt;
   uint32_t tt_gen = 1;
   uint32_t root_idx = 1;
 
@@ -238,6 +252,9 @@ struct UciEngine {
   bool has_prev = false;
   uint64_t hash_hist[1024]{};
   int hist_len = 0;
+  uint64_t hist_dup_hashes[64]{};
+  int hist_dup_cnt = 0;
+  bool hist_dup_overflow = false;
 
   // Per-search root path-dependent draw flags (cleared on set_position/clear_tree; never mutates shared DAG!)
   uint8_t root_edge_draw[UCI_MAX_LEGAL]{};
@@ -247,7 +264,19 @@ struct UciEngine {
   uint16_t root_init_edge_moves[UCI_MAX_LEGAL]{};
   int root_init_edge_cnt = 0;
 
-  std::vector<CacheEntry> cache;
+  // L2-resident path-prefix Board cache (~224 KB) to avoid replaying 15-25 make_move()s from root
+  static constexpr size_t PBC_SIZE = 1024;
+  static constexpr size_t PBC_MASK = PBC_SIZE - 1;
+  struct PathBoardEntry {
+    uint64_t path_hash;
+    uint32_t node_idx;
+    uint32_t gen;
+    Board board;
+  };
+  PathBoardEntry pbc[PBC_SIZE]{};
+  uint32_t pbc_gen = 1;
+
+  PodVec<CacheEntry> cache;
   std::vector<PendingLeaf> pending[2];
   std::vector<uint32_t> coll_nodes[2];
   std::vector<uint32_t> coll_edges[2];
@@ -255,6 +284,9 @@ struct UciEngine {
   PodVec<Edge> compact_edges;
   std::vector<uint32_t> compact_queue;
   float sqrt_tbl[128]{};
+  float depth_mult[128]{};
+  float inv_1p[1024]{};
+  float inv_cpuct_base = 1.0f;
 
   uint64_t cache_hits = 0;
   uint64_t cache_probes = 0;
@@ -269,18 +301,25 @@ struct UciEngine {
 
   UciEngine(const UciConfig& c) : cfg(c) {
     T();
-    for (int i = 0; i < 128; ++i) sqrt_tbl[i] = std::sqrt((float)i);
+    inv_cpuct_base = 1.0f / std::max(1.0f, cfg.cpuct_base);
+    for (int i = 0; i < 128; ++i) {
+      sqrt_tbl[i] = std::sqrt((float)i);
+      depth_mult[i] = (cfg.depth_alpha > 0.0f && i > 0) ? (1.0f + cfg.depth_alpha * sqrt_tbl[i]) : 1.0f;
+    }
+    for (int i = 0; i < 1024; ++i) inv_1p[i] = 1.0f / (1.0f + (float)i);
     nodes.reserve(1048576);
     nodes.prefault();
     edges.reserve(8388608);
     edges.prefault();
     if (cfg.use_dag) {
+      dag_tt.reserve(DAG_TT_SIZE);
       dag_tt.resize(DAG_TT_SIZE);
-      std::memset(dag_tt.data(), 0, dag_tt.size() * sizeof(DagTTEntry));
+      dag_tt.prefault();
     }
     if (cfg.use_cache) {
+      cache.reserve(NN_CACHE_SIZE);
       cache.resize(NN_CACHE_SIZE);
-      for (auto& ce : cache) ce.valid = 0;
+      cache.prefault();
     }
     pending[0].reserve(256);
     pending[1].reserve(256);
@@ -297,6 +336,43 @@ struct UciEngine {
     std::memset(compact_queue.data(), 0, compact_queue.size() * sizeof(uint32_t));
     compact_queue.clear();
     new_game();
+  }
+
+  inline void clear_pbc() {
+    if (++pbc_gen == 0) {
+      std::memset(pbc, 0, sizeof(pbc));
+      pbc_gen = 1;
+    }
+  }
+
+  inline void rebuild_hist_dups() {
+    hist_dup_cnt = 0;
+    hist_dup_overflow = false;
+    for (int i = 0; i < hist_len; ++i) {
+      int c = 0;
+      for (int j = 0; j < i; ++j) {
+        if (hash_hist[j] == hash_hist[i]) ++c;
+      }
+      if (c == 1) {
+        if (hist_dup_cnt < 64) hist_dup_hashes[hist_dup_cnt++] = hash_hist[i];
+        else hist_dup_overflow = true;
+      }
+    }
+  }
+
+  inline bool in_hist_dups(uint64_t h) const {
+    if (__builtin_expect(hist_dup_cnt == 0 && !hist_dup_overflow, 1)) return false;
+    if (__builtin_expect(hist_dup_overflow, 0)) {
+      int hc = 0;
+      for (int i = hist_len - 1; i >= 0; --i) {
+        if (hash_hist[i] == h && ++hc >= 2) return true;
+      }
+      return false;
+    }
+    for (int i = 0; i < hist_dup_cnt; ++i) {
+      if (hist_dup_hashes[i] == h) return true;
+    }
+    return false;
   }
 
   inline uint32_t alloc_node(uint64_t h) {
@@ -328,6 +404,7 @@ struct UciEngine {
     edges.clear();
     nodes.emplace_zero(); // sentinel 0
     edges.emplace_zero(); // sentinel 0
+    while (edges.size() & 3u) edges.emplace_zero(); // 64B cache-line align first_edge
     ++tt_gen;
     if (tt_gen == 0) {
       std::memset(dag_tt.data(), 0, dag_tt.size() * sizeof(DagTTEntry));
@@ -337,6 +414,7 @@ struct UciEngine {
     dag_insert(root_board.hash, root_idx);
     std::memset(root_edge_draw, 0, sizeof(root_edge_draw));
     root_init_edge_cnt = 0;
+    clear_pbc();
   }
 
   void new_game() {
@@ -344,6 +422,8 @@ struct UciEngine {
     has_prev = false;
     hist_len = 1;
     hash_hist[0] = root_board.hash;
+    hist_dup_cnt = 0;
+    hist_dup_overflow = false;
     clear_tree();
     pending[0].clear();
     pending[1].clear();
@@ -463,6 +543,8 @@ struct UciEngine {
     has_prev = hp;
     hist_len = new_hlen;
     std::memcpy(hash_hist, new_hist, new_hlen * sizeof(uint64_t));
+    rebuild_hist_dups();
+    clear_pbc();
     bool had_pending = !pending[0].empty() || !pending[1].empty() ||
                        !coll_nodes[0].empty() || !coll_nodes[1].empty();
     pending[0].clear();
@@ -591,6 +673,9 @@ struct UciEngine {
           compact_nodes[new_u].flags = 0;
           compact_nodes[new_u].touched_edges = 0;
           compact_nodes[new_u].sorted_k = 0;
+          compact_nodes[new_u].q_soft = (compact_nodes[new_u].weight_sum > 0.0f)
+                                            ? (compact_nodes[new_u].wl_sum / compact_nodes[new_u].weight_sum)
+                                            : compact_nodes[new_u].q_leaf;
         }
       } else {
         compact_nodes[new_u].first_edge = 0;
@@ -604,6 +689,7 @@ struct UciEngine {
     edges.resize(compact_edges.size());
     std::memcpy(edges.data(), compact_edges.data(), compact_edges.size() * sizeof(Edge));
     root_idx = 1;
+    clear_pbc();
 
     if (cfg.use_dag) {
       ++tt_gen;
@@ -630,18 +716,29 @@ struct UciEngine {
     return c;
   }
 
-  bool is_tree_rep(uint64_t h, const uint64_t* tree_h, int tree_len) const {
-    // 2-fold inside the search tree OR 3-fold including game history = draw!
-    for (int i = 0; i < tree_len; ++i) {
+  inline bool is_tree_rep_fast(uint64_t h, const uint64_t* tree_h, int tree_len, int r50) const {
+    if (r50 < 4) return false;
+    const int min_i = std::max(0, tree_len - r50);
+    for (int i = tree_len - 2; i >= min_i; i -= 2) {
       if (tree_h[i] == h) return true;
     }
-    int hc = 0;
-    for (int i = hist_len - 1; i >= 0; --i) {
-      if (hash_hist[i] == h) {
-        if (++hc >= 2) return true;
-      }
-    }
-    return false;
+    return in_hist_dups(h);
+  }
+
+  static inline float fast_logf(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    int32_t e = (int32_t)((bits - 0x3f3504f3u) >> 23);
+    uint32_t mbits = bits - ((uint32_t)e << 23);
+    float m;
+    std::memcpy(&m, &mbits, 4);
+    float mp1 = m + 1.0f;
+    float r = _mm_cvtss_f32(_mm_rcp_ss(_mm_set_ss(mp1)));
+    r = r * (2.0f - mp1 * r); // 24-bit full float32 reciprocal without vdivss
+    float z = (m - 1.0f) * r;
+    float z2 = z * z;
+    float p = z * (2.0f + z2 * (0.66666667f + z2 * (0.4f + z2 * 0.28571429f)));
+    return (float)e * 0.69314718056f + p;
   }
 
   inline float calc_unc_weight(float sig) const {
@@ -654,8 +751,8 @@ struct UciEngine {
 
   inline float get_cpuct(uint32_t parent_n, bool is_root) const {
     float base_c = is_root ? cfg.cpuct_root : cfg.cpuct;
-    float x = ((float)parent_n + 1.0f) / cfg.cpuct_base;
-    float lg = (x < 0.04f) ? (x * (1.0f - 0.5f * x)) : std::log(1.0f + x);
+    float x = ((float)parent_n + 1.0f) * inv_cpuct_base;
+    float lg = (x < 0.04f) ? (x * (1.0f - 0.5f * x)) : fast_logf(1.0f + x);
     return base_c + cfg.cpuct_factor * lg;
   }
 
@@ -669,150 +766,224 @@ struct UciEngine {
   }
 
   inline float node_q(const LowNode& nd) const {
-    if (cfg.soft_beta > 0.0f && nd.visits > 1 && nd.expanded == 1 && !nd.forced_single()) {
-      return nd.q_soft;
-    }
-    return (nd.weight_sum > 0.0f) ? (nd.wl_sum / nd.weight_sum) : nd.q_leaf;
+    return nd.q_soft;
   }
 
   inline float node_unc(const LowNode& nd) const {
     return (nd.weight_sum > 0.0f) ? (nd.unc_sum / nd.weight_sum) : (nd.err_leaf > 0.0f ? nd.err_leaf : 0.215f);
   }
 
-  int select_edge(uint32_t u_idx, bool is_root) const {
+  inline int select_edge_nonroot_fast(uint32_t u_idx) const {
     const LowNode& u = nodes[u_idx];
-    int ne = u.num_edges;
+    const int ne = u.num_edges;
     if (ne <= 1) return 0;
-    // Sorted-by-prior O(1) fast exit: if no edge has been touched yet on a non-root node,
-    // edge 0 has the highest prior among all unvisited edges and always wins PUCT!
-    if (!is_root && u.touched_edges == 0) return 0;
+    const int te = std::min<int>((int)u.touched_edges, ne);
+    if (te == 0) return 0;
 
-    uint32_t fe = u.first_edge;
-    const Edge* __restrict ep = edges.data() + fe;
+    const Edge* __restrict ep = edges.data() + u.first_edge;
     const LowNode* __restrict np = nodes.data();
 
-    // Fast path when both F4b cert_beta == 0 and prior_damp_beta == 0:
-    // Non-root scans ONLY [0..touched_edges-1] (typically 1-6 edges = 1 cache line!) + ep[touched_edges]!
-    if (cfg.cert_beta <= 0.0f && cfg.prior_damp_beta <= 0.0f) {
-      if (!is_root) {
-        int te = (int)u.touched_edges;
-        if (te > ne) te = ne;
-        uint32_t local_n = 1;
-        float visited_p = 0.0f;
-        for (int i = 0; i < te; ++i) {
-          const Edge& e = ep[i];
-          uint32_t en = e.visits + e.in_flight();
-          local_n += en;
-          if (en > 0) visited_p += e.prior;
-          if (e.child_node > 0) __builtin_prefetch(np + e.child_node, 0, 1);
-        }
-        float sqrt_n = std::sqrt((float)local_n);
-        float cpuct = get_cpuct(local_n, false);
-        if (cfg.puct_v_scale > 0.0f && u.weight_sum > 1e-4f) {
-          cpuct *= calc_puct_v_mult(u);
-        }
-        float c_sqrt = cpuct * sqrt_n;
-        float parent_q = node_q(u);
-        float fpu = parent_q - cfg.fpu_red * std::sqrt(visited_p);
-
-        int best_i = (te < ne) ? te : 0;
-        float best_s = (te < ne) ? (fpu + c_sqrt * ep[te].prior) : -1e9f;
-        const float vl_q = cfg.vl_q;
-        for (int i = 0; i < te; ++i) {
-          const Edge& e = ep[i];
-          float q = fpu;
-          if (e.child_node > 0) {
-            const LowNode& ch = np[e.child_node];
-            if (ch.term_state == -1) q = 1.50f - 0.002f * (float)ch.mate_ply;
-            else if (ch.term_state == 1) q = -1.50f + 0.001f * (float)ch.mate_ply;
-            else if (ch.visits > 0) {
-              q = -node_q(ch);
-              uint32_t inf_u = e.in_flight();
-              if (vl_q > 0.0f && inf_u > 0) {
+    // Specialized te == 1 fast path (most common visited internal node: 1 child vs top unvisited prior!)
+    if (te == 1) {
+      const Edge& e0 = ep[0];
+      const uint32_t ch0 = e0.child_node;
+      if (ch0 > 0) __builtin_prefetch(np + ch0, 0, 1);
+      const uint32_t ns0 = e0.visits + e0.in_flight();
+      const uint32_t local_n = 1u + ns0;
+      const float visited_p = (ns0 > 0) ? e0.prior : 0.0f;
+      float cpuct = get_cpuct(local_n, false);
+      if (__builtin_expect(cfg.puct_v_scale > 0.0f && u.weight_sum > 1e-4f, 0)) {
+        cpuct *= calc_puct_v_mult(u);
+      }
+      const float c_sqrt = cpuct * std::sqrt((float)local_n);
+      const float fpu = u.q_soft - cfg.fpu_red * std::sqrt(visited_p);
+      float q0 = fpu;
+      if (ch0 > 0) {
+        const LowNode& ch = np[ch0];
+        if (__builtin_expect(ch.term_state == 0, 1)) {
+          if (ch.visits > 0) {
+            q0 = -ch.q_soft;
+            if (__builtin_expect(cfg.vl_q > 0.0f, 0)) {
+              uint32_t inf_u = e0.in_flight();
+              if (inf_u > 0) {
                 float w = (ch.weight_sum > 0.0f) ? ch.weight_sum : (float)ch.visits;
                 float inf = (float)inf_u;
-                q = (q * w - vl_q * inf) / (w + inf);
+                q0 = (q0 * w - cfg.vl_q * inf) / (w + inf);
               }
             }
           }
-          uint32_t ns = e.visits + e.in_flight();
-          float s = q + c_sqrt * e.prior / (1.0f + (float)ns);
-          if (s > best_s || (s == best_s && i < best_i)) {
-            best_s = s;
-            best_i = i;
-          }
-        }
-        return best_i;
-      }
-
-      // Root fast path (handles root_edge_draw and arbitrary guarded/retempered root edges)
-      uint32_t local_n = 1;
-      float visited_p = 0.0f;
-      int best_unvis_i = -1;
-      float best_unvis_p = -1.0f;
-      int active_idx[UCI_MAX_LEGAL];
-      int n_act = 0;
-      for (int i = 0; i < ne; ++i) {
-        const Edge& e = ep[i];
-        uint32_t en = e.visits + e.in_flight();
-        uint32_t ch = e.child_node;
-        uint8_t rd = root_edge_draw[i];
-        if ((en | ch | rd) == 0) {
-          if (e.prior > best_unvis_p) {
-            best_unvis_p = e.prior;
-            best_unvis_i = i;
-          }
-        } else {
-          local_n += en;
-          if (en > 0) visited_p += e.prior;
-          if (ch > 0 && !rd) __builtin_prefetch(np + ch, 0, 1);
-          active_idx[n_act++] = i;
+        } else if (ch.term_state == -1) {
+          q0 = 1.50f - 0.002f * (float)ch.mate_ply;
+        } else if (ch.term_state == 1) {
+          q0 = -1.50f + 0.001f * (float)ch.mate_ply;
+        } else if (ch.visits > 0) {
+          q0 = -ch.q_soft;
         }
       }
-      float sqrt_n = std::sqrt((float)local_n);
-      float cpuct = get_cpuct(local_n, true);
-      if (cfg.puct_v_scale > 0.0f && u.weight_sum > 1e-4f) {
-        cpuct *= calc_puct_v_mult(u);
-      }
-      float c_sqrt = cpuct * sqrt_n;
-      float parent_q = node_q(u);
-      float fpu = parent_q - cfg.fpu_red_root * std::sqrt(visited_p);
+      const float inv0 = (ns0 < 1024u) ? inv_1p[ns0] : (1.0f / (1.0f + (float)ns0));
+      const float s0 = q0 + (c_sqrt * e0.prior) * inv0;
+      const float s1 = fpu + c_sqrt * ep[1].prior;
+      return (s1 > s0) ? 1 : 0;
+    }
 
-      int best_i = (best_unvis_i >= 0) ? best_unvis_i : 0;
-      float best_s = (best_unvis_i >= 0) ? (fpu + c_sqrt * best_unvis_p) : -1e9f;
-      const float vl_q = cfg.vl_q;
+    uint32_t local_n = 1;
+    float visited_p = 0.0f;
+    for (int i = 0; i < te; ++i) {
+      const Edge& e = ep[i];
+      uint32_t en = e.visits + e.in_flight();
+      local_n += en;
+      if (en > 0) visited_p += e.prior;
+      if (e.child_node > 0) __builtin_prefetch(np + e.child_node, 0, 1);
+    }
+    float cpuct = get_cpuct(local_n, false);
+    if (__builtin_expect(cfg.puct_v_scale > 0.0f && u.weight_sum > 1e-4f, 0)) {
+      cpuct *= calc_puct_v_mult(u);
+    }
+    const float c_sqrt = cpuct * std::sqrt((float)local_n);
+    const float fpu = u.q_soft - cfg.fpu_red * std::sqrt(visited_p);
 
-      for (int k = 0; k < n_act; ++k) {
-        int i = active_idx[k];
+    int best_i = 0;
+    float best_s = -1e9f;
+    const float vl_q = cfg.vl_q;
+    if (__builtin_expect(vl_q <= 0.0f, 1)) {
+      for (int i = 0; i < te; ++i) {
         const Edge& e = ep[i];
         float q = fpu;
-        if (root_edge_draw[i]) {
-          q = 0.0f;
-        } else if (e.child_node > 0) {
-          const LowNode& ch = np[e.child_node];
+        const uint32_t ch_idx = e.child_node;
+        if (ch_idx > 0) {
+          const LowNode& ch = np[ch_idx];
+          if (__builtin_expect(ch.term_state == 0, 1)) {
+            if (ch.visits > 0) q = -ch.q_soft;
+          } else if (ch.term_state == -1) {
+            q = 1.50f - 0.002f * (float)ch.mate_ply;
+          } else if (ch.term_state == 1) {
+            q = -1.50f + 0.001f * (float)ch.mate_ply;
+          } else if (ch.visits > 0) {
+            q = -ch.q_soft;
+          }
+        }
+        const uint32_t ns = e.visits + e.in_flight();
+        const float inv = (ns < 1024u) ? inv_1p[ns] : (1.0f / (1.0f + (float)ns));
+        const float s = q + (c_sqrt * e.prior) * inv;
+        if (s > best_s) {
+          best_s = s;
+          best_i = i;
+        }
+      }
+    } else {
+      for (int i = 0; i < te; ++i) {
+        const Edge& e = ep[i];
+        float q = fpu;
+        const uint32_t ch_idx = e.child_node;
+        const uint32_t inf_u = e.in_flight();
+        if (ch_idx > 0) {
+          const LowNode& ch = np[ch_idx];
           if (ch.term_state == -1) q = 1.50f - 0.002f * (float)ch.mate_ply;
           else if (ch.term_state == 1) q = -1.50f + 0.001f * (float)ch.mate_ply;
           else if (ch.visits > 0) {
-            q = -node_q(ch);
-            uint32_t inf_u = e.in_flight();
-            if (vl_q > 0.0f && inf_u > 0) {
+            q = -ch.q_soft;
+            if (inf_u > 0) {
               float w = (ch.weight_sum > 0.0f) ? ch.weight_sum : (float)ch.visits;
               float inf = (float)inf_u;
               q = (q * w - vl_q * inf) / (w + inf);
             }
           }
         }
-        uint32_t ns = e.visits + e.in_flight();
-        float s = q + c_sqrt * e.prior / (1.0f + (float)ns);
-        if (s > best_s || (s == best_s && i < best_i)) {
+        const uint32_t ns = e.visits + inf_u;
+        const float inv = (ns < 1024u) ? inv_1p[ns] : (1.0f / (1.0f + (float)ns));
+        const float s = q + (c_sqrt * e.prior) * inv;
+        if (s > best_s) {
           best_s = s;
           best_i = i;
         }
       }
-      return best_i;
     }
+    if (te < ne) {
+      const float su = fpu + c_sqrt * ep[te].prior;
+      if (su > best_s) best_i = te;
+    }
+    return best_i;
+  }
 
-    // Slow path (F4b cert_beta > 0 or A4 prior_damp_beta > 0): also bounded to scan_n!
+  [[gnu::noinline]] int select_edge_root_fast(uint32_t u_idx) const {
+    const LowNode& u = nodes[u_idx];
+    const int ne = u.num_edges;
+    if (ne <= 1) return 0;
+    const Edge* __restrict ep = edges.data() + u.first_edge;
+    const LowNode* __restrict np = nodes.data();
+
+    uint32_t local_n = 1;
+    float visited_p = 0.0f;
+    int best_unvis_i = -1;
+    float best_unvis_p = -1.0f;
+    int active_idx[UCI_MAX_LEGAL];
+    int n_act = 0;
+    for (int i = 0; i < ne; ++i) {
+      const Edge& e = ep[i];
+      uint32_t en = e.visits + e.in_flight();
+      uint32_t ch = e.child_node;
+      uint8_t rd = root_edge_draw[i];
+      if ((en | ch | rd) == 0) {
+        if (e.prior > best_unvis_p) {
+          best_unvis_p = e.prior;
+          best_unvis_i = i;
+        }
+      } else {
+        local_n += en;
+        if (en > 0) visited_p += e.prior;
+        if (ch > 0 && !rd) __builtin_prefetch(np + ch, 0, 1);
+        active_idx[n_act++] = i;
+      }
+    }
+    float cpuct = get_cpuct(local_n, true);
+    if (cfg.puct_v_scale > 0.0f && u.weight_sum > 1e-4f) {
+      cpuct *= calc_puct_v_mult(u);
+    }
+    const float c_sqrt = cpuct * std::sqrt((float)local_n);
+    const float fpu = u.q_soft - cfg.fpu_red_root * std::sqrt(visited_p);
+
+    int best_i = (best_unvis_i >= 0) ? best_unvis_i : 0;
+    float best_s = (best_unvis_i >= 0) ? (fpu + c_sqrt * best_unvis_p) : -1e9f;
+    const float vl_q = cfg.vl_q;
+
+    for (int k = 0; k < n_act; ++k) {
+      int i = active_idx[k];
+      const Edge& e = ep[i];
+      float q = fpu;
+      const uint32_t inf_u = e.in_flight();
+      if (root_edge_draw[i]) {
+        q = 0.0f;
+      } else if (e.child_node > 0) {
+        const LowNode& ch = np[e.child_node];
+        if (ch.term_state == -1) q = 1.50f - 0.002f * (float)ch.mate_ply;
+        else if (ch.term_state == 1) q = -1.50f + 0.001f * (float)ch.mate_ply;
+        else if (ch.visits > 0) {
+          q = -ch.q_soft;
+          if (vl_q > 0.0f && inf_u > 0) {
+            float w = (ch.weight_sum > 0.0f) ? ch.weight_sum : (float)ch.visits;
+            float inf = (float)inf_u;
+            q = (q * w - vl_q * inf) / (w + inf);
+          }
+        }
+      }
+      const uint32_t ns = e.visits + inf_u;
+      const float inv = (ns < 1024u) ? inv_1p[ns] : (1.0f / (1.0f + (float)ns));
+      const float s = q + (c_sqrt * e.prior) * inv;
+      if (s > best_s || (s == best_s && i < best_i)) {
+        best_s = s;
+        best_i = i;
+      }
+    }
+    return best_i;
+  }
+
+  [[gnu::noinline]] int select_edge_slow(uint32_t u_idx, bool is_root) const {
+    const LowNode& u = nodes[u_idx];
+    int ne = u.num_edges;
+    if (ne <= 1) return 0;
+    if (!is_root && u.touched_edges == 0) return 0;
+    const Edge* __restrict ep = edges.data() + u.first_edge;
+    const LowNode* __restrict np = nodes.data();
     const int scan_n = is_root ? ne : std::min<int>(ne, (int)u.touched_edges + 1);
     uint32_t local_n = 1;
     float visited_p = 0.0f;
@@ -1036,19 +1207,21 @@ struct UciEngine {
       }
 
       int dd = (path_len - 1) - k;
-      float wk = (cfg.depth_alpha > 0.0f && dd > 0)
-                     ? (w_unc * (1.0f + cfg.depth_alpha * (dd < 128 ? sqrt_tbl[dd] : std::sqrt((float)dd))))
-                     : w_unc;
+      float wk = w_unc * depth_mult[dd];
       nd.visits += 1;
       nd.weight_sum += wk;
       nd.wl_sum += wk * v;
       nd.wl_sq_sum += wk * v * v;
       nd.d_sum += wk * d;
       nd.unc_sum += wk * leaf_sig;
-      if (cfg.soft_beta > 0.0f && k < path_len - 1) {
-        update_soft_q(nd);
-      } else if (nd.visits == 1) {
-        nd.q_soft = v;
+      if (__builtin_expect(cfg.soft_beta > 0.0f, 0)) {
+        if (k < path_len - 1 && nd.visits > 1 && nd.expanded == 1 && !nd.forced_single()) {
+          update_soft_q(nd);
+        } else {
+          nd.q_soft = nd.wl_sum / nd.weight_sum;
+        }
+      } else {
+        nd.q_soft = nd.wl_sum / nd.weight_sum;
       }
       v = -v;
     }
@@ -1081,31 +1254,29 @@ struct UciEngine {
       if (std::popcount(mid) == 1) dc_blockers |= mid;
     }
 
+    const uint64_t chk_mask[6] = {chk_p, chk_n, chk_b, chk_r, chk_q, 0ULL};
     const int us_off = (int)us * 6;
+    const bool has_dc = (dc_blockers != 0);
     for (int k = 0; k < nm; ++k) {
       const Move m = moves[k];
       const MoveType mt = m.type();
       bool may_check = (mt != MT_NORMAL);
-      if (!may_check) {
+      if (__builtin_expect(!may_check, 1)) {
         const int fr = m.from();
         const int to = m.to();
-        const uint64_t to_bb = 1ULL << to;
         const int p = (int)b.sq_piece[fr] - us_off;
-        if (p == PAWN)        may_check = (chk_p & to_bb) != 0;
-        else if (p == KNIGHT) may_check = (chk_n & to_bb) != 0;
-        else if (p == BISHOP) may_check = (chk_b & to_bb) != 0;
-        else if (p == ROOK)   may_check = (chk_r & to_bb) != 0;
-        else if (p == QUEEN)  may_check = (chk_q & to_bb) != 0;
-        if (!may_check && (dc_blockers & (1ULL << fr))) {
-          may_check = (t.line_bb[eksq][fr] & to_bb) == 0;
+        may_check = ((chk_mask[p] >> to) & 1ULL) != 0;
+        if (__builtin_expect(!may_check && has_dc, 0)) {
+          if (dc_blockers & (1ULL << fr)) {
+            may_check = (t.line_bb[eksq][fr] & (1ULL << to)) == 0;
+          }
         }
       }
       if (!may_check) continue;
       Board nb = b;
       nb.make_move(m);
       if (!nb.in_check()) continue;
-      Move opp[UCI_MAX_LEGAL];
-      if (nb.gen_legal(opp) == 0) return true;
+      if (!nb.has_any_legal_move()) return true;
     }
     return false;
   }
@@ -1305,7 +1476,7 @@ struct UciEngine {
   void expand_node(uint32_t u_idx, const Board& b, const Move* moves, int nm,
                    const float* probs, float wl, float mlh, float err_sig, bool check_m1) {
     if (nodes[u_idx].expanded != 0) return;
-    if (edges.size() + (size_t)nm >= MAX_EDGES || nodes.size() + 2 >= MAX_LOW_NODES) {
+    if (edges.size() + (size_t)nm + 4 >= MAX_EDGES || nodes.size() + 2 >= MAX_LOW_NODES) {
       // Capped leaf: mark expanded=2 so gather_batch never re-queues in an infinite GPU loop
       nodes[u_idx].expanded = 2;
       nodes[u_idx].q_leaf = wl;
@@ -1315,6 +1486,9 @@ struct UciEngine {
       return;
     }
 
+    // Align first_edge to 4-edge (64B) cache line so ep[0..3] ALWAYS fit in 1 cache line!
+    size_t pad = (4u - (edges.size() & 3u)) & 3u;
+    if (pad) edges.alloc_uninit(pad);
     uint32_t fe = (uint32_t)edges.size();
     Edge* dst_e = edges.alloc_uninit((size_t)nm);
     nodes[u_idx].first_edge = fe;
@@ -1325,22 +1499,21 @@ struct UciEngine {
     nodes[u_idx].q_soft = wl;
     nodes[u_idx].mlh = mlh;
 
-    const uint8_t our_pawn = static_cast<uint8_t>(b.stm * 6 + PAWN);
+    const uint64_t our_pawns = b.pc[b.stm][PAWN];
+    const uint64_t occ_all = b.all_occ;
     int best0 = 0, best1 = -1;
     float p0 = -1e30f, p1 = -1e30f;
     for (int k = 0; k < nm; ++k) {
+      if ((k & 3) == 0 && k + 8 < nm) __builtin_prefetch(dst_e + k + 8, 1, 0);
       const Move m = moves[k];
-      const bool is_r50_reset =
-          (b.sq_piece[m.from()] == our_pawn) ||
-          (b.sq_piece[m.to()] != Board::EMPTY) ||
-          (m.type() == MT_EP);
+      const uint64_t r50_bit = ((our_pawns >> m.from()) | (occ_all >> m.to())) & 1ULL;
       const float pr = probs[k];
       Edge& e = dst_e[k];
       e.child_node = 0;
       e.visits = 0;
       e.prior = pr;
       e.move_data = m.data;
-      e.in_flight_flags = is_r50_reset ? 0x8000u : 0u;
+      e.in_flight_flags = (uint16_t)(r50_bit << 15);
       if (pr > p1) {
         if (pr > p0) {
           p1 = p0; best1 = best0;
@@ -1464,16 +1637,44 @@ struct UciEngine {
 
       auto ensure_board = [&](int n_edges) {
         if (board_ready) return;
-        b = root_board;
-        prev = prev_board;
-        hp = has_prev;
+        if (n_edges == 0) {
+          b = root_board;
+          prev = prev_board;
+          hp = has_prev;
+          board_ready = true;
+          return;
+        }
+        uint64_t ph[128];
+        uint64_t h = root_board.hash ^ ((uint64_t)root_idx * 0x9E3779B97F4A7C15ULL);
+        ph[0] = h;
         for (int k = 0; k < n_edges; ++k) {
-          Move m(edges[edge_path[k]].move_data);
+          h = (h ^ ((uint64_t)edge_path[k] + 0x9E3779B97F4A7C15ULL)) * 0xBF58476D1CE4E5B9ULL;
+          h ^= (h >> 27);
+          ph[k + 1] = h;
+        }
+        int start_k = 0;
+        for (int d = n_edges - 1; d >= 1; --d) {
+          const PathBoardEntry& pe = pbc[ph[d] & PBC_MASK];
+          if (pe.gen == pbc_gen && pe.path_hash == ph[d] && pe.node_idx == node_path[d]) {
+            b = pe.board;
+            start_k = d;
+            break;
+          }
+        }
+        if (start_k == 0) {
+          b = root_board;
+        }
+        for (int k = start_k; k < n_edges; ++k) {
           if (k == n_edges - 1) {
             prev = b;
             hp = true;
           }
-          b.make_move(m);
+          b.make_move(Move(edges[edge_path[k]].move_data));
+          PathBoardEntry& pe = pbc[ph[k + 1] & PBC_MASK];
+          pe.path_hash = ph[k + 1];
+          pe.node_idx = node_path[k + 1];
+          pe.gen = pbc_gen;
+          pe.board = b;
         }
         board_ready = true;
       };
@@ -1556,8 +1757,13 @@ struct UciEngine {
           }
 
           // Compute exact rep0/rep1 & check cache eligibility
-          const uint8_t cur_r0 = (count_reps(b.hash, tree_h, tree_hlen) >= 2) ? 1 : 0;
-          const uint8_t cur_r1 = (hp && count_reps(prev.hash, tree_h, std::max(0, tree_hlen - 1)) >= 2) ? 1 : 0;
+          const uint8_t cur_r0 =
+              (path_len > 1 && b.rule50 < 4) ? 0
+                                             : ((count_reps(b.hash, tree_h, tree_hlen) >= 2) ? 1 : 0);
+          const uint8_t cur_r1 =
+              (!hp || (path_len > 2 && prev.rule50 < 4))
+                  ? 0
+                  : ((count_reps(prev.hash, tree_h, std::max(0, tree_hlen - 1)) >= 2) ? 1 : 0);
           const bool cache_eligible = (cfg.use_cache && nm <= 128 && cur_r0 == 0 && cur_r1 == 0);
 
           // Universal check-prefiltered Mate-in-1 resolution BEFORE GPU eval (0 GPU evals + 0 wasted edges!)
@@ -1636,14 +1842,45 @@ struct UciEngine {
         }
 
         // Expanded internal node -> select edge & descend (lazy hash-only on already-linked edges!)
-        const int ei = select_edge(u, path_len == 1);
+        const bool is_root_ply = (path_len == 1);
+        const int ei =
+            __builtin_expect(cfg.cert_beta <= 0.0f && cfg.prior_damp_beta <= 0.0f, 1)
+                ? (is_root_ply ? select_edge_root_fast(u) : select_edge_nonroot_fast(u))
+                : select_edge_slow(u, is_root_ply);
         if (ei >= (int)nodes[u].touched_edges) {
           nodes[u].touched_edges = (uint8_t)(ei + 1);
-          if (nodes[u].touched_edges >= nodes[u].sorted_k && nodes[u].sorted_k < nodes[u].num_edges) {
+          uint8_t sk = nodes[u].sorted_k;
+          const uint16_t ne_u = nodes[u].num_edges;
+          if (nodes[u].touched_edges >= sk && sk < ne_u) {
             Edge* ep_sort = edges.data() + nodes[u].first_edge;
-            std::sort(ep_sort + nodes[u].sorted_k, ep_sort + nodes[u].num_edges,
-                      [](const Edge& a, const Edge& b) { return a.prior > b.prior; });
-            nodes[u].sorted_k = (uint8_t)nodes[u].num_edges;
+            if (sk < 8 && (int)ne_u - (int)sk > 4) {
+              // O(N) lazy top-2 selection instead of eager O(N log N) std::sort!
+              int b0 = sk, b1 = -1;
+              float v0 = ep_sort[sk].prior, v1 = -1e30f;
+              for (int k = (int)sk + 1; k < (int)ne_u; ++k) {
+                float pr = ep_sort[k].prior;
+                if (pr > v1) {
+                  if (pr > v0) {
+                    v1 = v0; b1 = b0;
+                    v0 = pr; b0 = k;
+                  } else {
+                    v1 = pr; b1 = k;
+                  }
+                }
+              }
+              if (b0 != (int)sk) {
+                std::swap(ep_sort[sk], ep_sort[b0]);
+                if (b1 == (int)sk) b1 = b0;
+              }
+              if (b1 > (int)sk + 1) {
+                std::swap(ep_sort[sk + 1], ep_sort[b1]);
+              }
+              nodes[u].sorted_k = (uint8_t)(sk + 2);
+            } else {
+              std::sort(ep_sort + sk, ep_sort + ne_u,
+                        [](const Edge& a, const Edge& b) { return a.prior > b.prior; });
+              nodes[u].sorted_k = (uint8_t)ne_u;
+            }
           }
         }
         const uint32_t e_idx = nodes[u].first_edge + (uint32_t)ei;
@@ -1653,24 +1890,26 @@ struct UciEngine {
 
         if (next_u > 0 && !board_ready) {
           // Fast hash-only interior descent: ZERO Board copy / make_move!
-          const uint64_t next_h = nodes[next_u].hash;
-          const int next_r50 = sel_e.r50_reset() ? 0 : (cur_rule50 + 1);
-          const bool hit_rep = (path_len == 1)
-                                   ? (count_reps(next_h, tree_h, tree_hlen) >= 2)
-                                   : is_tree_rep(next_h, tree_h, tree_hlen);
-          bool hit_r50 = false;
-          if (!hit_rep && next_r50 >= 100) {
-            // Checkmate overrides 50-move rule in FIDE chess -> reconstruct board for this rare corner case
-            ensure_board(path_len);
-            if (!b.in_check()) {
-              hit_r50 = true;
-            } else {
-              Move tmp_m[UCI_MAX_LEGAL];
-              if (b.gen_legal(tmp_m) > 0) hit_r50 = true;
+          const LowNode& next_nd = nodes[next_u];
+          if (next_nd.expanded == 1 && next_nd.num_edges > 0) {
+            __builtin_prefetch(&edges[next_nd.first_edge], 0, 1);
+            if (next_nd.touched_edges > 4) {
+              __builtin_prefetch(&edges[next_nd.first_edge + 4], 0, 1);
             }
           }
-          if (hit_rep || hit_r50) {
-            if (path_len == 1) root_edge_draw[ei] = 1;
+          const uint64_t next_h = next_nd.hash;
+          const int next_r50 = sel_e.r50_reset() ? 0 : (cur_rule50 + 1);
+          const bool hit_rep = is_root_ply
+                                   ? in_hist_dups(next_h)
+                                   : is_tree_rep_fast(next_h, tree_h, tree_hlen, next_r50);
+          bool hit_r50 = false;
+          if (__builtin_expect(!hit_rep && next_r50 >= 100, 0)) {
+            // Checkmate overrides 50-move rule in FIDE chess -> reconstruct board for this rare corner case
+            ensure_board(path_len);
+            if (!b.in_check() || b.has_any_legal_move()) hit_r50 = true;
+          }
+          if (__builtin_expect(hit_rep || hit_r50, 0)) {
+            if (is_root_ply) root_edge_draw[ei] = 1;
             edges[e_idx].visits += 1;
             backprop(node_path, edge_path, path_len, 0.0f, 1.0f, tw, 0.02f, false);
             ++resolved_cnt;
@@ -1690,20 +1929,15 @@ struct UciEngine {
             __builtin_prefetch(&dag_tt[b.hash & DAG_TT_MASK], 0, 1);
           }
 
-          const bool hit_rep = (path_len == 1)
-                                   ? (count_reps(b.hash, tree_h, tree_hlen) >= 2)
-                                   : is_tree_rep(b.hash, tree_h, tree_hlen);
+          const bool hit_rep = is_root_ply
+                                   ? in_hist_dups(b.hash)
+                                   : is_tree_rep_fast(b.hash, tree_h, tree_hlen, cur_rule50);
           bool hit_r50 = false;
-          if (!hit_rep && b.rule50 >= 100) {
-            if (!b.in_check()) {
-              hit_r50 = true;
-            } else {
-              Move tmp_m[UCI_MAX_LEGAL];
-              if (b.gen_legal(tmp_m) > 0) hit_r50 = true;
-            }
+          if (__builtin_expect(!hit_rep && b.rule50 >= 100, 0)) {
+            if (!b.in_check() || b.has_any_legal_move()) hit_r50 = true;
           }
-          if (hit_rep || hit_r50) {
-            if (path_len == 1) root_edge_draw[ei] = 1;
+          if (__builtin_expect(hit_rep || hit_r50, 0)) {
+            if (is_root_ply) root_edge_draw[ei] = 1;
             edges[e_idx].visits += 1;
             backprop(node_path, edge_path, path_len, 0.0f, 1.0f, tw, 0.02f, false);
             ++resolved_cnt;
@@ -1724,6 +1958,9 @@ struct UciEngine {
                 next_u = tt_u;
                 edges[e_idx].child_node = next_u;
                 ++dag_hits;
+                if (nodes[next_u].expanded == 1 && nodes[next_u].num_edges > 0) {
+                  __builtin_prefetch(&edges[nodes[next_u].first_edge], 0, 1);
+                }
               }
             }
             if (next_u == 0) {
@@ -1744,7 +1981,7 @@ struct UciEngine {
         }
 
         // dag_classic Transposition Catch-Up Backup (enabled when cfg.use_dag >= 2):
-        if (cfg.use_dag >= 2 && catchup_cnt < max_catchup) {
+        if (__builtin_expect(cfg.use_dag >= 2 && catchup_cnt < max_catchup, 0)) {
           const LowNode& ch = nodes[next_u];
           if (ch.expanded == 1 && ch.term_state == 0 && ch.in_flight == 0 &&
               ch.visits > edges[e_idx].visits + 4) {
@@ -1762,9 +1999,6 @@ struct UciEngine {
         }
 
         u = next_u;
-        if (nodes[u].expanded == 1 && nodes[u].num_edges > 0) {
-          __builtin_prefetch(&edges[nodes[u].first_edge], 0, 1);
-        }
         if (path_len < 127) {
           node_path[path_len++] = u;
         } else {
@@ -1777,7 +2011,7 @@ struct UciEngine {
 
     if (eval_cnt > 0) {
       const bool do_tac = (cfg.compute_tac != 0);
-      #pragma omp parallel for num_threads(4) schedule(static) if (eval_cnt >= 32)
+      #pragma omp parallel for num_threads(4) schedule(static) if (do_tac && eval_cnt >= 32)
       for (int ei = 0; ei < eval_cnt; ++ei) {
         const PendingLeaf& p = pend[ei];
         p.board.pack_lc0(out_boards[ei], p.has_prev ? &p.prev : nullptr, p.r0, p.r1, do_tac);
@@ -1785,16 +2019,6 @@ struct UciEngine {
         uint16_t* dst = out_legal_idx + (size_t)ei * UCI_MAX_LEGAL;
         Color stm = p.board.stm;
         for (int k = 0; k < p.num_moves; ++k) dst[k] = (uint16_t)p.moves[k].to_lc0_idx(stm);
-        uint16_t pv = (p.num_moves > 0) ? dst[0] : 0;
-        for (int k = p.num_moves; k < UCI_MAX_LEGAL; ++k) dst[k] = pv;
-      }
-      if (eval_cnt < cfg.minibatch) {
-        for (int ei = eval_cnt; ei < cfg.minibatch; ++ei) {
-          out_boards[ei] = out_boards[0];
-          out_legal_cnt[ei] = out_legal_cnt[0];
-          std::memcpy(out_legal_idx + (size_t)ei * UCI_MAX_LEGAL, out_legal_idx,
-                      UCI_MAX_LEGAL * sizeof(uint16_t));
-        }
       }
     }
     ++batches_total;
@@ -1823,8 +2047,8 @@ struct UciEngine {
     const float tw = cfg.use_unc_weight ? cfg.unc_cap : 1.0f;
     for (int b_idx = 0; b_idx < n_eval; ++b_idx) {
       const PendingLeaf& pl = pend[b_idx];
-      if (cfg.use_cache && b_idx + 1 < n_eval) {
-        const PendingLeaf& nxt = pend[b_idx + 1];
+      if (cfg.use_cache && b_idx + 2 < n_eval) {
+        const PendingLeaf& nxt = pend[b_idx + 2];
         if (nxt.num_moves <= 128 && nxt.r0 == 0 && nxt.r1 == 0) {
           __builtin_prefetch(&cache[nxt.cache_key & NN_CACHE_MASK], 1, 1);
         }
