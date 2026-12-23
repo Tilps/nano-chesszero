@@ -971,7 +971,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
