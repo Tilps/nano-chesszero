@@ -147,7 +147,7 @@ def extract_dataset(pgn_paths: list[str], min_ply: int = 8, max_positions: int =
     eng = lib.uci_create(ctypes.byref(cfg))
 
     h_b = torch.empty((1, PACKED_BYTES), dtype=torch.uint8)
-    h_li = torch.empty((1, UCI_MAX_LEGAL), dtype=torch.uint16)
+    h_li = torch.zeros((1, UCI_MAX_LEGAL), dtype=torch.uint16)
     h_lc = torch.empty((1,), dtype=torch.uint16)
 
     boards_list = []
