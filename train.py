@@ -469,6 +469,20 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, 2.0, 0.35, 48, 48, args.p_full, 4, args.td_lambda)
 
+    if args.schedule == "v15_pcr":
+        # Gentle KataGo Gumbel PCR with p_mid=0 after 0.15: deep N=96..128 policy targets at ~56..76 avg sims/move
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, 1.0, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, 1.0, 10, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.00, 0.70, 0.25, 230, rt, 0.38, 16, 64, 0.50, 8, args.td_lambda)
+        elif frac < 0.75:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 24, 96, 0.55, 6, args.td_lambda)
+        else:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.35, 24, 128, 0.50, 5, args.td_lambda)
+
     if args.schedule == "v10_pcr":
         # Gentle KataGo Gumbel PCR: ~same avg sims/move as v7 (34..55), 2x deeper N=64..128 policy targets!
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0

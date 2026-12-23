@@ -762,6 +762,14 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=2, n_attn=3, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_1c128_4a160":
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=1, n_attn=4, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_1c128_4a160_smol8":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=1, n_attn=4, heads=5, ffn=320, pol_d=64, val_fc_d=192, smol_r=8, **kw)
+    if arch == "hybrid_1c128_4a160_val":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=1, n_attn=4, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw_val)
+    if arch == "hybrid_1c128_5a160":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=1, n_attn=5, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
+    if arch == "hybrid_1c128_4a160_ffn416":
+        return HybridConvAttnNet(c=160, c_conv=128, n_conv=1, n_attn=4, heads=5, ffn=416, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_0c128_5a160":
         return HybridConvAttnNet(c=160, c_conv=128, n_conv=0, n_attn=5, heads=5, ffn=320, pol_d=64, val_fc_d=192, **kw)
     if arch == "hybrid_0c160_6a160":
