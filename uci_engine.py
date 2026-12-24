@@ -200,8 +200,8 @@ class FusedUciInfer(nn.Module):
 
 class NativeUciRunner:
     def __init__(self, ckpt_path: str, use_ema: bool = True, minibatch: int = 128,
-                 pst: float = 1.45, vst: float = 0.90, cpuct: float = 2.20,
-                 cpuct_root: float = 2.20, cpuct_base: float = 38739.0, cpuct_factor: float = 2.0,
+                 pst: float = 1.30, vst: float = 0.78, cpuct: float = 1.85,
+                 cpuct_root: float = 1.85, cpuct_base: float = 38739.0, cpuct_factor: float = 2.0,
                  fpu_red: float = 0.20, fpu_red_root: float = 0.10,
                  soft_beta: float = 0.0, ro_q_weight: float = 0.0, ro_lcb_k: float = 0.7,
                  max_coll: int = 0, use_cache: bool = True, use_dag: bool = True,
@@ -920,12 +920,12 @@ def main():
     ap.add_argument("--latest", action="store_true")
     ap.add_argument("--minibatch", type=int, default=128)
     ap.add_argument("--max-coll", type=int, default=0)
-    ap.add_argument("--pst", type=float, default=1.45)
-    ap.add_argument("--vst", type=float, default=0.90)
+    ap.add_argument("--pst", type=float, default=1.30)
+    ap.add_argument("--vst", type=float, default=0.78)
     ap.add_argument("--pst-root", type=float, default=0.0, help="Root policy softmax temperature (0=use pst)")
     ap.add_argument("--vl-q", type=float, default=0.0, help="Q virtual loss penalty (0=Lc0 visit-only VL)")
-    ap.add_argument("--cpuct", type=float, default=2.20)
-    ap.add_argument("--cpuct-root", type=float, default=2.20)
+    ap.add_argument("--cpuct", type=float, default=1.85)
+    ap.add_argument("--cpuct-root", type=float, default=1.85)
     ap.add_argument("--cpuct-base", type=float, default=38739.0)
     ap.add_argument("--cpuct-factor", type=float, default=2.0)
     ap.add_argument("--fpu-red", type=float, default=0.20)
