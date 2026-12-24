@@ -3,15 +3,29 @@ from __future__ import annotations
 
 import copy
 import sys
+import tempfile
+from types import SimpleNamespace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import numpy as np
 import torch
-from model import BitboardUnpacker, build_model
+from model import BitboardUnpacker, build_model, export_to_lc0_pbgz
 from muon import MuonAdamW
 from net2wider import widen_hybrid_model
-from train import FusedInferSyncer, MAX_LEGAL, PACKED_BYTES, compute_loss, compute_st_val_weight, load_lib
+from train import (
+    FusedInferSyncer,
+    GpuReplayBuffer,
+    MAX_LEGAL,
+    PACKED_BYTES,
+    SAMPLE_BYTES,
+    SAMPLE_DTYPE,
+    compute_loss,
+    compute_st_val_weight,
+    get_curriculum_stage,
+    load_lib,
+)
 from uci_engine import fuse_conv_bn_inplace, load_uci_lib
 
 
@@ -19,9 +33,10 @@ def test_cpp_libraries():
     sp = load_lib()
     assert sp.sp_sizeof_packed_board() == PACKED_BYTES
     assert sp.sp_max_legal() == MAX_LEGAL
+    assert sp.sp_sizeof_train_sample() == 1120 == SAMPLE_BYTES == SAMPLE_DTYPE.itemsize
     uci = load_uci_lib()
     assert hasattr(uci, "uci_create") and hasattr(uci, "uci_gather_batch")
-    print("[PASS] C++ libselfplay.so and libucimcts.so ABI verified.")
+    print(f"[PASS] C++ libselfplay.so (TrainSample={SAMPLE_BYTES}B) and libucimcts.so ABI verified.")
 
 
 def test_model_and_fused_syncer():
@@ -153,9 +168,171 @@ def test_phase_i0b_features():
     print("[PASS] Phase I0b features (st_val_cd_min, pv2-aux, v256, 1cnxt128_4a160) verified.")
 
 
+def test_phase_j0_features():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    # 1. Verify add_pinned() is bit-exact with add() across all TrainSample fields (incl. opp3, st4, st20)
+    if device == "cuda":
+        rng = np.random.default_rng(123)
+        n = 64
+        arr = np.zeros(n, dtype=SAMPLE_DTYPE)
+        arr["board"] = rng.integers(0, 256, size=(n, PACKED_BYTES), dtype=np.uint8)
+        arr["pol_idx"] = rng.integers(0, 1858, size=(n, 64), dtype=np.uint16)
+        arr["pol_prob"] = rng.random((n, 64), dtype=np.float32)
+        arr["has_policy"] = rng.integers(0, 2, size=n, dtype=np.uint8)
+        arr["wdl_target"] = rng.random((n, 3), dtype=np.float32)
+        arr["soft_wdl"] = rng.random((n, 3), dtype=np.float32)
+        arr["z_wdl"] = rng.random((n, 3), dtype=np.float32)
+        arr["mlh"] = rng.random(n, dtype=np.float32)
+        arr["future_board"] = rng.integers(0, 13, size=(n, 64), dtype=np.uint8)
+        arr["child_q_idx"] = rng.integers(0, 1858, size=(n, 16), dtype=np.uint16)
+        arr["child_q_val"] = rng.uniform(-1.0, 1.0, size=(n, 16)).astype(np.float32)
+        arr["child_q_wt"] = rng.uniform(0.0, 5.0, size=(n, 16)).astype(np.float32)
+        arr["has_opp_move"] = rng.integers(0, 2, size=n, dtype=np.uint8)
+        arr["opp_move_flat"] = rng.integers(0, 4096, size=n, dtype=np.uint16)
+        arr["tac2"] = rng.integers(0, 2**63, size=(n, 6), dtype=np.uint64)
+        arr["future_board_2"] = rng.integers(0, 13, size=(n, 64), dtype=np.uint8)
+        arr["has_fut2"] = rng.integers(0, 2, size=n, dtype=np.uint8)
+        arr["has_pv2_move"] = rng.integers(0, 2, size=n, dtype=np.uint8)
+        arr["pv2_move_flat"] = rng.integers(0, 4096, size=n, dtype=np.uint16)
+        arr["has_opp3_move"] = rng.integers(0, 2, size=n, dtype=np.uint8)
+        arr["opp3_move_flat"] = rng.integers(0, 4096, size=n, dtype=np.uint16)
+        arr["st4_wdl_q"] = rng.integers(0, 256, size=(n, 3), dtype=np.uint8)
+        arr["st20_wdl_q"] = rng.integers(0, 256, size=(n, 3), dtype=np.uint8)
+
+        rb_a = GpuReplayBuffer(
+            capacity=128, min_window=64,
+            use_st_val=True, use_fut2_aux=True, use_tac2_aux=True,
+            use_pv2_aux=True, use_opp3_aux=True, use_st4_val=True, use_st20_val=True,
+        )
+        rb_b = GpuReplayBuffer(
+            capacity=128, min_window=64,
+            use_st_val=True, use_fut2_aux=True, use_tac2_aux=True,
+            use_pv2_aux=True, use_opp3_aux=True, use_st4_val=True, use_st20_val=True,
+        )
+        rb_a.add(arr)
+        raw_pinned = torch.from_numpy(arr.view(np.uint8).reshape(n, SAMPLE_BYTES).copy()).pin_memory()
+        rb_b.add_pinned(raw_pinned, n)
+        rb_b.wait_stage()
+        torch.cuda.synchronize()
+        for field in (
+            "board", "pol_idx", "pol_prob", "has_policy", "wdl_target", "soft_wdl", "st_wdl",
+            "mlh", "future_board", "future_board_2", "has_fut2", "tac2",
+            "child_q_idx", "child_q_val", "child_q_wt", "has_opp_move", "opp_move_flat",
+            "has_pv2_move", "pv2_move_flat", "has_opp3_move", "opp3_move_flat",
+            "st4_wdl_q", "st20_wdl_q",
+        ):
+            ta = getattr(rb_a, field)[:n]
+            tb = getattr(rb_b, field)[:n]
+            assert torch.equal(ta, tb), f"add_pinned mismatch on field {field}"
+
+        # Verify default-OFF allocates 0 tensors for opt-in fields
+        rb_off = GpuReplayBuffer(capacity=128, min_window=64)
+        assert rb_off.has_opp3_move is None and rb_off.opp3_move_flat is None
+        assert rb_off.st4_wdl_q is None and rb_off.st20_wdl_q is None
+
+    # 2. Verify all 3 new capacity arches + opp3/st4/st20 aux heads + AdamW routing + Conv-BN fusion + torch.compile(compute_loss)
+    new_arches = (
+        "hybrid_1c128_4a160_v320_p80",
+        "hybrid_1c128_4a192_v256",
+        "hybrid_1c128_5a160_v256",
+    )
+    loss_fn = torch.compile(compute_loss) if device == "cuda" else compute_loss
+    for arch in new_arches:
+        torch.manual_seed(23)
+        m = build_model(
+            arch, in_c=34,
+            use_opp_aux=True, use_st_val=True, use_pv2_aux=True,
+            use_opp3_aux=True, use_st4_val=True, use_st20_val=True,
+        ).to(device)
+        if device == "cuda":
+            m = m.to(memory_format=torch.channels_last)
+        for mod in m.modules():
+            if isinstance(mod, torch.nn.BatchNorm2d):
+                mod.running_mean.normal_(0.0, 0.2)
+                mod.running_var.uniform_(0.5, 2.0)
+                mod.weight.data.uniform_(0.5, 1.5)
+                mod.bias.data.normal_(0.0, 0.2)
+        m.eval()
+        inf1 = copy.deepcopy(m).eval()
+        syncer = FusedInferSyncer(inf1, m, is_nhwc=(device == "cuda"))
+        assert len(syncer.fused_pairs) == 3, f"{arch}: expected 3 fused Conv+BN pairs"
+        inf2 = copy.deepcopy(m).eval()
+        fuse_conv_bn_inplace(inf2)
+
+        x = torch.randn(4, 34, 8, 8, device=device)
+        if device == "cuda":
+            x = x.to(memory_format=torch.channels_last)
+        with torch.no_grad():
+            p0, w0, _ = m.forward_infer(x)
+            p1, w1, _ = inf1.forward_infer(x)
+            p2, w2, _ = inf2.forward_infer(x)
+        assert (p0 - p1).abs().max().item() < 2e-3 and (w0 - w1).abs().max().item() < 2e-3
+        assert (p0 - p2).abs().max().item() < 2e-3 and (w0 - w2).abs().max().item() < 2e-3
+
+        m.train()
+        opt = MuonAdamW(m, lr_muon=0.02, lr_adam=2e-3)
+        muon_ids = {id(p) for p in opt.muon_params}
+        for p in (
+            m.opp3_q.weight, m.opp3_k.weight,
+            m.st4_val_head.weight, m.st20_val_head.weight,
+        ):
+            assert id(p) not in muon_ids, f"Aux head param leaked into Muon in {arch}"
+
+        out = m.forward_train(x)
+        assert "opp3_pol" in out and out["opp3_pol"].shape == (4, 4096)
+        assert "st4_val" in out and out["st4_val"].shape == (4, 3)
+        assert "st20_val" in out and out["st20_val"].shape == (4, 3)
+        loss, _ = loss_fn(
+            out,
+            pol_idx=torch.zeros((4, 64), dtype=torch.int64, device=device),
+            pol_prob=torch.full((4, 64), 1.0 / 64.0, device=device),
+            has_policy=torch.ones(4, device=device),
+            wdl_target=torch.full((4, 3), 1.0 / 3.0, device=device),
+            soft_wdl=torch.full((4, 3), 1.0 / 3.0, device=device),
+            st_wdl=torch.full((4, 3), 1.0 / 3.0, device=device),
+            mlh_target=torch.full((4,), 0.5, device=device),
+            fut_target=torch.zeros((4, 64), dtype=torch.int64, device=device),
+            cq_idx=torch.zeros((4, 16), dtype=torch.int64, device=device),
+            cq_val=torch.zeros((4, 16), device=device),
+            cq_wt=torch.ones((4, 16), device=device),
+            has_opp=torch.ones(4, device=device),
+            opp_target=torch.randint(0, 4096, (4,), device=device),
+            has_pv2=torch.ones(4, device=device),
+            pv2_target=torch.randint(0, 4096, (4,), device=device),
+            has_opp3=torch.ones(4, device=device),
+            opp3_target=torch.randint(0, 4096, (4,), device=device),
+            st4_wdl_q=torch.tensor([[200, 40, 15], [10, 200, 45], [5, 50, 200], [85, 85, 85]], dtype=torch.uint8, device=device),
+            st20_wdl_q=torch.tensor([[150, 80, 25], [30, 180, 45], [20, 60, 175], [90, 80, 85]], dtype=torch.uint8, device=device),
+        )
+        loss.backward()
+        for p in (
+            m.opp3_q.weight, m.opp3_k.weight,
+            m.st4_val_head.weight, m.st4_val_head.bias,
+            m.st20_val_head.weight, m.st20_val_head.bias,
+        ):
+            assert torch.isfinite(p.grad).all() and p.grad.abs().sum().item() > 0
+
+    # 3. Verify v16_1h schedule transitions
+    dummy_args = SimpleNamespace(
+        no_curriculum=False, schedule="v16_1h", sp_resign_thresh=0.95,
+        sp_resign_frac=0.15, p_full=1.0, td_lambda=0.90,
+        dynamic_sims=False, n_fast=24, n_full=24,
+    )
+    assert get_curriculum_stage(0.02, dummy_args) == (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, 1.0, 12, 1.0)
+    assert get_curriculum_stage(0.10, dummy_args) == (0.15, 0.18, 0.42, 0.25, 180, 2.0, 0.42, 24, 24, 1.0, 10, 1.0)
+    assert get_curriculum_stage(0.25, dummy_args) == (0.05, 0.00, 0.70, 0.25, 230, 0.95, 0.38, 32, 32, 1.0, 8, 0.90)
+    assert get_curriculum_stage(0.55, dummy_args) == (0.04, 0.00, 0.74, 0.22, 260, 0.95, 0.36, 48, 48, 1.0, 6, 0.90)
+    assert get_curriculum_stage(0.75, dummy_args) == (0.04, 0.00, 0.74, 0.22, 260, 0.95, 0.35, 64, 64, 1.0, 6, 0.90)
+    assert get_curriculum_stage(0.95, dummy_args) == (0.04, 0.00, 0.74, 0.22, 260, 0.95, 0.35, 80, 80, 1.0, 5, 0.90)
+
+    print("[PASS] Phase J0 features (add_pinned ABI, opp3/st4/st20 aux, 3 new arches, v16_1h) verified.")
+
+
 if __name__ == "__main__":
     test_cpp_libraries()
     test_model_and_fused_syncer()
     test_net2wider_exactness_and_grads()
     test_phase_i0b_features()
+    test_phase_j0_features()
     print("\nALL NANO-CHESSZERO TESTS PASSED!")

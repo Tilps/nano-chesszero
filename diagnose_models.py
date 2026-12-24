@@ -88,12 +88,16 @@ def load_model_from_ckpt(ckpt_path: str, use_ema: bool = True):
         use_unrect = bool(ckpt.get("unrect_conv", args.get("unrect_conv", False)))
         use_opt_pol = bool(args.get("opt_pol_aux", False)) or any("opt_pol_q" in k for k in state.keys())
         use_pv2 = bool(args.get("pv2_aux", False)) or any("pv2_q" in k for k in state.keys())
+        use_opp3 = bool(args.get("opp3_aux", False)) or any("opp3_q" in k for k in state.keys())
+        use_st4 = bool(args.get("st4_val_aux", False)) or any("st4_val_head" in k for k in state.keys())
+        use_st20 = bool(args.get("st20_val_aux", False)) or any("st20_val_head" in k for k in state.keys())
         core = build_model(
             arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp,
             use_err_head=use_err, use_st_val=use_st, use_fut2_aux=use_fut2, use_tac2_aux=use_tac2,
             use_hl_gauss=use_hl, global_stem=use_gstem,
             x0_skips=use_x0, relu2_ffn=use_relu2, pol_softcap=pol_softcap,
             unrect_conv=use_unrect, use_opt_pol_aux=use_opt_pol, use_pv2_aux=use_pv2,
+            use_opp3_aux=use_opp3, use_st4_val=use_st4, use_st20_val=use_st20,
         ).cuda()
         core.load_state_dict(state)
 

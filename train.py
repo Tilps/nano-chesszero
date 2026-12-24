@@ -137,7 +137,12 @@ SAMPLE_DTYPE = np.dtype(
         ("has_fut2", np.uint8),
         ("has_pv2_move", np.uint8),
         ("pv2_move_flat", np.uint16),
-        ("pad", np.uint8, (4,)),
+        ("has_opp3_move", np.uint8),
+        ("pad_opp3", np.uint8),
+        ("opp3_move_flat", np.uint16),
+        ("st4_wdl_q", np.uint8, (3,)),
+        ("st20_wdl_q", np.uint8, (3,)),
+        ("pad", np.uint8, (2,)),
     ],
     align=True,
 )
@@ -201,6 +206,9 @@ class GpuReplayBuffer:
         use_fut2_aux: bool = False,
         use_tac2_aux: bool = False,
         use_pv2_aux: bool = False,
+        use_opp3_aux: bool = False,
+        use_st4_val: bool = False,
+        use_st20_val: bool = False,
         recency_pow: float = 1.0,
     ):
         self.cap = capacity
@@ -210,6 +218,9 @@ class GpuReplayBuffer:
         self.use_fut2_aux = use_fut2_aux
         self.use_tac2_aux = use_tac2_aux
         self.use_pv2_aux = use_pv2_aux
+        self.use_opp3_aux = use_opp3_aux
+        self.use_st4_val = use_st4_val
+        self.use_st20_val = use_st20_val
         self.recency_pow = float(recency_pow)
         self.board = torch.empty((capacity, PACKED_BYTES), dtype=torch.uint8, device="cuda")
         self.pol_idx = torch.empty((capacity, MAX_POLICY_SPARSE), dtype=torch.uint16, device="cuda")
@@ -230,6 +241,10 @@ class GpuReplayBuffer:
         self.opp_move_flat = torch.empty((capacity,), dtype=torch.uint16, device="cuda")
         self.has_pv2_move = torch.empty((capacity,), dtype=torch.uint8, device="cuda") if use_pv2_aux else None
         self.pv2_move_flat = torch.empty((capacity,), dtype=torch.uint16, device="cuda") if use_pv2_aux else None
+        self.has_opp3_move = torch.empty((capacity,), dtype=torch.uint8, device="cuda") if use_opp3_aux else None
+        self.opp3_move_flat = torch.empty((capacity,), dtype=torch.uint16, device="cuda") if use_opp3_aux else None
+        self.st4_wdl_q = torch.empty((capacity, 3), dtype=torch.uint8, device="cuda") if use_st4_val else None
+        self.st20_wdl_q = torch.empty((capacity, 3), dtype=torch.uint8, device="cuda") if use_st20_val else None
         self._copy_stream = torch.cuda.Stream()
         self._stage_ev = torch.cuda.Event()
         self._stage_pending = False
@@ -271,6 +286,13 @@ class GpuReplayBuffer:
         if self.has_pv2_move is not None:
             self.has_pv2_move[dst_start:end].copy_(_sl("has_pv2_move").squeeze(1))
             self.pv2_move_flat[dst_start:end].copy_(_sl("pv2_move_flat", torch.uint16).squeeze(1))
+        if self.has_opp3_move is not None:
+            self.has_opp3_move[dst_start:end].copy_(_sl("has_opp3_move").squeeze(1))
+            self.opp3_move_flat[dst_start:end].copy_(_sl("opp3_move_flat", torch.uint16).squeeze(1))
+        if self.st4_wdl_q is not None:
+            self.st4_wdl_q[dst_start:end].copy_(_sl("st4_wdl_q"))
+        if self.st20_wdl_q is not None:
+            self.st20_wdl_q[dst_start:end].copy_(_sl("st20_wdl_q"))
 
     @torch.no_grad()
     def add_pinned(self, raw_u8_pinned: torch.Tensor, n: int) -> None:
@@ -328,6 +350,13 @@ class GpuReplayBuffer:
         if self.has_pv2_move is not None:
             self.has_pv2_move[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_pv2_move"])), non_blocking=True)
             self.pv2_move_flat[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["pv2_move_flat"])), non_blocking=True)
+        if self.has_opp3_move is not None:
+            self.has_opp3_move[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_opp3_move"])), non_blocking=True)
+            self.opp3_move_flat[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["opp3_move_flat"])), non_blocking=True)
+        if self.st4_wdl_q is not None:
+            self.st4_wdl_q[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["st4_wdl_q"])), non_blocking=True)
+        if self.st20_wdl_q is not None:
+            self.st20_wdl_q[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["st20_wdl_q"])), non_blocking=True)
 
     @torch.no_grad()
     def add(self, arr: np.ndarray) -> None:
@@ -384,6 +413,10 @@ class GpuReplayBuffer:
             self.tac2.index_select(0, idx) if self.tac2 is not None else None,
             self.has_pv2_move.index_select(0, idx).float() if self.has_pv2_move is not None else None,
             self.pv2_move_flat.index_select(0, idx).to(torch.int64) if self.pv2_move_flat is not None else None,
+            self.has_opp3_move.index_select(0, idx).float() if self.has_opp3_move is not None else None,
+            self.opp3_move_flat.index_select(0, idx).to(torch.int64) if self.opp3_move_flat is not None else None,
+            self.st4_wdl_q.index_select(0, idx) if self.st4_wdl_q is not None else None,
+            self.st20_wdl_q.index_select(0, idx) if self.st20_wdl_q is not None else None,
         )
 
 
@@ -657,6 +690,22 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 96, 96, args.p_full, 5, args.td_lambda)
 
+    if args.schedule == "v16_1h":
+        # Clean 1h schedule (exact v7_nomid p_mid=0 after 0.15, late N: 48->64->80 for T3-Safe 480k/s)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.42:
+            return (0.05, 0.00, 0.70, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.68:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.86:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.35, 80, 80, args.p_full, 5, args.td_lambda)
+
     if args.schedule == "v7_nomid":
         # Exact v7 with p_mid=0.00 for frac >= 0.15 (weight shifted to p_open, keeping p_end=0.04-0.05)
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -833,12 +882,19 @@ def compute_loss(
     tac2_target: torch.Tensor | None = None,
     has_pv2: torch.Tensor | None = None,
     pv2_target: torch.Tensor | None = None,
+    has_opp3: torch.Tensor | None = None,
+    opp3_target: torch.Tensor | None = None,
+    st4_wdl_q: torch.Tensor | None = None,
+    st20_wdl_q: torch.Tensor | None = None,
     use_aux: bool = True,
     surprise_alpha: float = 0.0,
     wdl_weight: float = 1.5,
     pol_weight: float = 1.0,
     st_val_weight: float | torch.Tensor = 0.50,
     pv2_weight: float = 0.15,
+    opp3_weight: float = 0.15,
+    st4_val_weight: float = 0.35,
+    st20_val_weight: float = 0.35,
     hl_gauss_weight: float = 0.40,
     hl_edges: torch.Tensor | None = None,
     opt_pol_weight: float = 0.25,
@@ -909,10 +965,27 @@ def compute_loss(
             loss_pv2 = (pv2_ce * has_pv2).sum() / has_pv2.sum().clamp_min(1.0)
             total = total + pv2_weight * loss_pv2
 
+        if opp3_target is not None and has_opp3 is not None and "opp3_pol" in out:
+            opp3_ce = F.cross_entropy(out["opp3_pol"].float(), opp3_target, reduction="none")
+            loss_opp3 = (opp3_ce * has_opp3).sum() / has_opp3.sum().clamp_min(1.0)
+            total = total + opp3_weight * loss_opp3
+
         if "st_val" in out and st_wdl is not None:
             log_st = F.log_softmax(out["st_val"].float(), dim=-1)
             loss_st = -(st_wdl * log_st).sum(dim=-1).mean()
             total = total + st_val_weight * loss_st
+
+        if "st4_val" in out and st4_wdl_q is not None:
+            tgt4 = st4_wdl_q.float() / 255.0
+            tgt4 = tgt4 / tgt4.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            loss_st4 = -(tgt4 * F.log_softmax(out["st4_val"].float(), dim=-1)).sum(dim=-1).mean()
+            total = total + st4_val_weight * loss_st4
+
+        if "st20_val" in out and st20_wdl_q is not None:
+            tgt20 = st20_wdl_q.float() / 255.0
+            tgt20 = tgt20 / tgt20.sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            loss_st20 = -(tgt20 * F.log_softmax(out["st20_val"].float(), dim=-1)).sum(dim=-1).mean()
+            total = total + st20_val_weight * loss_st20
 
         if "err" in out:
             with torch.no_grad():
@@ -989,6 +1062,12 @@ def main():
     ap.add_argument("--st-val-cd-min", type=float, default=-1.0, help="If >=0, linearly decay st_val weight to this min during cooldown (<0=constant legacy)")
     ap.add_argument("--pv2-aux", action="store_true", help="Predict own +2-ply continuation move as aux head (0ms eval cost, default OFF)")
     ap.add_argument("--pv2-weight", type=float, default=0.15, help="Loss weight for +2-ply own-continuation move aux head")
+    ap.add_argument("--opp3-aux", action="store_true", help="Predict opponent +3-ply counter-reply move as aux head (0ms eval cost, default OFF)")
+    ap.add_argument("--opp3-weight", type=float, default=0.15, help="Loss weight for +3-ply opponent counter-reply move aux head")
+    ap.add_argument("--st4-val-aux", action="store_true", help="Train +4-ply tactical WDL aux head (0ms eval cost, default OFF)")
+    ap.add_argument("--st4-val-weight", type=float, default=0.35, help="Loss weight for +4-ply tactical WDL aux head")
+    ap.add_argument("--st20-val-aux", action="store_true", help="Train +20-ply strategic WDL aux head (0ms eval cost, default OFF)")
+    ap.add_argument("--st20-val-weight", type=float, default=0.35, help="Loss weight for +20-ply strategic WDL aux head")
     ap.add_argument("--fut2-aux", action="store_true", help="Predict board occupancy +2 plies ahead as aux head (0ms eval cost)")
     ap.add_argument("--tac2-aux", action="store_true", help="Predict 6 pure-rules multi-attack/hanging planes as aux head (0ms eval cost)")
     ap.add_argument("--hl-gauss", action="store_true", help="Train 31-bin HL-Gauss categorical value aux head (0ms eval cost, default OFF)")
@@ -1074,7 +1153,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
@@ -1127,7 +1206,9 @@ def main():
                         use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
                         x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn,
                         pol_softcap=args.pol_softcap, unrect_conv=args.unrect_conv,
-                        use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux).cuda()
+                        use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
+                        use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux,
+                        use_st20_val=args.st20_val_aux).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
     ema_model = copy.deepcopy(model).eval()
@@ -1385,6 +1466,9 @@ def main():
         use_fut2_aux=args.fut2_aux,
         use_tac2_aux=args.tac2_aux,
         use_pv2_aux=args.pv2_aux,
+        use_opp3_aux=args.opp3_aux,
+        use_st4_val=args.st4_val_aux,
+        use_st20_val=args.st20_val_aux,
         recency_pow=args.replay_recency_pow,
     )
     loss_compiled = torch.compile(compute_loss)
@@ -1560,6 +1644,7 @@ def main():
                     use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
                     x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
                     unrect_conv=args.unrect_conv, use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
+                    use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux, use_st20_val=args.st20_val_aux,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -1688,7 +1773,8 @@ def main():
 
                     (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                      mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t,
-                     fut2_t, has_fut2_t, tac2_raw, has_pv2, pv2_t) = replay.sample_tensors(args.batch_size)
+                     fut2_t, has_fut2_t, tac2_raw, has_pv2, pv2_t,
+                     has_opp3, opp3_t, st4_q_t, st20_q_t) = replay.sample_tensors(args.batch_size)
                     x_in = unpacker(b_raw, dtype=torch.bfloat16)
                     if is_nhwc:
                         x_in = x_in.to(memory_format=torch.channels_last)
@@ -1704,12 +1790,17 @@ def main():
                         tac_target=tac_t, has_opp=has_opp, opp_target=opp_t,
                         fut2_target=fut2_t, has_fut2=has_fut2_t, tac2_target=tac2_t,
                         has_pv2=has_pv2, pv2_target=pv2_t,
+                        has_opp3=has_opp3, opp3_target=opp3_t,
+                        st4_wdl_q=st4_q_t, st20_wdl_q=st20_q_t,
                         use_aux=(not args.no_aux),
                         surprise_alpha=args.surprise_weight,
                         wdl_weight=args.wdl_weight,
                         pol_weight=args.pol_weight,
                         st_val_weight=st_val_w_gpu,
                         pv2_weight=args.pv2_weight,
+                        opp3_weight=args.opp3_weight,
+                        st4_val_weight=args.st4_val_weight,
+                        st20_val_weight=args.st20_val_weight,
                         hl_gauss_weight=args.hl_gauss_weight,
                         hl_edges=hl_edges,
                         opt_pol_weight=args.opt_pol_weight,

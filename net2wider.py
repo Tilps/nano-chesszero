@@ -248,13 +248,13 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
         dst.val_fc.bias.data.zero_()
         dst.val_fc.bias.data[:vf_old].copy_(src.val_fc.bias.detach())
 
-    for attr in ("wdl_head", "mlh_head", "q_aux_head", "err_head", "st_val_head", "hl_val_head"):
+    for attr in ("wdl_head", "mlh_head", "q_aux_head", "err_head", "st_val_head", "st4_val_head", "st20_val_head", "hl_val_head"):
         if hasattr(dst, attr) and hasattr(src, attr):
             _pad_linear(getattr(dst, attr), getattr(src, attr), init_new_out=0.0)
 
     # 8. Aux heads
     _pad_linear(dst.fut_head, src.fut_head, init_new_out=0.0)
-    for attr in ("cq_q", "cq_k", "opp_q", "opp_k", "opt_pol_q", "opt_pol_k", "pv2_q", "pv2_k"):
+    for attr in ("cq_q", "cq_k", "opp_q", "opp_k", "opt_pol_q", "opt_pol_k", "pv2_q", "pv2_k", "opp3_q", "opp3_k"):
         if hasattr(dst, attr) and hasattr(src, attr):
             _pad_linear(getattr(dst, attr), getattr(src, attr), init_new_out=0.0)
     for attr in ("tac_head", "fut2_head", "tac2_head"):

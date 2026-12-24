@@ -141,10 +141,18 @@ struct alignas(8) TrainSample {
   uint8_t  has_fut2;                      // 1 if t + 2 < T, else 0
   uint8_t  has_pv2_move;                  // 1 if t + 2 < T, else 0
   uint16_t pv2_move_flat;                 // 0..4095 (fr_pov*64 + to_pov) of own played move at ply t+2 in ply t's STM POV
-  uint8_t  pad[4];
+  uint8_t  has_opp3_move;                 // 1 if t + 3 < T, else 0
+  uint8_t  pad_opp3;                      // explicit 2-byte alignment pad for opp3_move_flat
+  uint16_t opp3_move_flat;                // 0..4095 (fr_pov*64 + to_pov) of opponent's reply at ply t+3 in ply t's STM POV
+  uint8_t  st4_wdl_q[3];                  // quantized [0..255] +4-ply tactical WDL in ply t's STM POV
+  uint8_t  st20_wdl_q[3];                 // quantized [0..255] +20-ply strategic WDL in ply t's STM POV
+  uint8_t  pad[2];
 };
-static_assert(sizeof(TrainSample) == 1112, "TrainSample size must remain 1112 bytes");
+static_assert(sizeof(TrainSample) == 1120, "TrainSample size must be 1120 bytes");
 static_assert(offsetof(TrainSample, pv2_move_flat) == offsetof(TrainSample, has_fut2) + 2, "TrainSample pv2_move_flat alignment");
+static_assert(offsetof(TrainSample, opp3_move_flat) == offsetof(TrainSample, has_fut2) + 6, "TrainSample opp3_move_flat alignment");
+static_assert(offsetof(TrainSample, st4_wdl_q) == offsetof(TrainSample, has_fut2) + 8, "TrainSample st4_wdl_q alignment");
+static_assert(offsetof(TrainSample, st20_wdl_q) == offsetof(TrainSample, has_fut2) + 11, "TrainSample st20_wdl_q alignment");
 
 struct alignas(8) SelfPlayStats {
   uint64_t total_evals;
@@ -265,6 +273,8 @@ struct SavedPos {
   bool has_prev = false;
   float z_wdl[3]{};
   float st_wdl[3]{};
+  uint8_t st4_wdl_q[3]{};
+  uint8_t st20_wdl_q[3]{};
   float mlh = 0.5f;
   uint8_t future_board[64]{};
   uint8_t future_board_2[64]{};
@@ -274,6 +284,8 @@ struct SavedPos {
   uint8_t has_opp_move = 0;
   uint16_t pv2_move_flat = 0;
   uint8_t has_pv2_move = 0;
+  uint16_t opp3_move_flat = 0;
+  uint8_t has_opp3_move = 0;
   uint8_t piece_bucket = 1;
 };
 
@@ -1405,6 +1417,10 @@ struct Engine {
       smp.has_fut2 = g.reeval_src.has_fut2;
       smp.has_pv2_move = g.reeval_src.has_pv2_move;
       smp.pv2_move_flat = g.reeval_src.pv2_move_flat;
+      smp.has_opp3_move = g.reeval_src.has_opp3_move;
+      smp.opp3_move_flat = g.reeval_src.opp3_move_flat;
+      std::memcpy(smp.st4_wdl_q, g.reeval_src.st4_wdl_q, 3);
+      std::memcpy(smp.st20_wdl_q, g.reeval_src.st20_wdl_q, 3);
       smp.opp_move_flat = g.reeval_src.opp_move_flat;
       smp.has_opp_move = g.reeval_src.has_opp_move;
 
@@ -1690,6 +1706,25 @@ struct Engine {
           st_w[1] = (res_t == 0) ? 1.0f : 0.0f;
           st_w[2] = (res_t < 0) ? 1.0f : 0.0f;
         }
+        auto fill_st_wdl_q = [&](int horizon, uint8_t dst[3]) {
+          int hk = t + horizon;
+          float w[3];
+          if (hk < T) {
+            w[0] = g.traj[hk].soft_wdl[0];
+            w[1] = g.traj[hk].soft_wdl[1];
+            w[2] = g.traj[hk].soft_wdl[2];
+          } else {
+            int res_t = (pr.stm == WHITE) ? result_white : -result_white;
+            w[0] = (res_t > 0) ? 1.0f : 0.0f;
+            w[1] = (res_t == 0) ? 1.0f : 0.0f;
+            w[2] = (res_t < 0) ? 1.0f : 0.0f;
+          }
+          for (int k = 0; k < 3; ++k) {
+            dst[k] = (uint8_t)std::lround(std::clamp(w[k], 0.0f, 1.0f) * 255.0f);
+          }
+        };
+        fill_st_wdl_q(4, smp.st4_wdl_q);
+        fill_st_wdl_q(20, smp.st20_wdl_q);
         for (int k = 0; k < 3; ++k) {
           smp.soft_wdl[k] = pr.soft_wdl[k];
           smp.z_wdl[k] = st_w[k];
@@ -1717,6 +1752,18 @@ struct Engine {
           smp.has_fut2 = 0;
           smp.pv2_move_flat = 0;
           smp.has_pv2_move = 0;
+        }
+
+        // +3-ply opponent counter-reply move in ply t's STM POV (same STM-POV flip as opp_move_flat at t+1)
+        if (t + 3 < T) {
+          Move om3(g.traj[t + 3].played_move_data);
+          int o3fr = (pr.stm == BLACK) ? (om3.from() ^ 56) : om3.from();
+          int o3to = (pr.stm == BLACK) ? (om3.to() ^ 56) : om3.to();
+          smp.opp3_move_flat = (uint16_t)(o3fr * 64 + o3to);
+          smp.has_opp3_move = 1;
+        } else {
+          smp.opp3_move_flat = 0;
+          smp.has_opp3_move = 0;
         }
 
         // 6 pure-rules tactical planes (multi-attacker & hanging pieces, zero inference cost!)
@@ -1765,6 +1812,10 @@ struct Engine {
             sp.has_fut2 = smp.has_fut2;
             sp.has_pv2_move = smp.has_pv2_move;
             sp.pv2_move_flat = smp.pv2_move_flat;
+            sp.has_opp3_move = smp.has_opp3_move;
+            sp.opp3_move_flat = smp.opp3_move_flat;
+            std::memcpy(sp.st4_wdl_q, smp.st4_wdl_q, 3);
+            std::memcpy(sp.st20_wdl_q, smp.st20_wdl_q, 3);
             sp.opp_move_flat = smp.opp_move_flat;
             sp.has_opp_move = smp.has_opp_move;
             sp.piece_bucket = smp.piece_bucket;

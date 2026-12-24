@@ -68,7 +68,7 @@ class MuonAdamW:
         adam_val_decay: List[torch.nn.Parameter] = []
         adam_nodecay: List[torch.nn.Parameter] = []
 
-        head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "opt_pol_", "pv2_", "val_proj", "policy_head", "tac_head")
+        head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "opt_pol_", "pv2_", "opp3_", "val_proj", "policy_head", "tac_head")
         if not val_fc_muon:
             head_keys = head_keys + ("val_fc",)
 
