@@ -145,7 +145,8 @@ def fuse_conv_bn_inplace(mod: nn.Module) -> None:
             mod.stem[1] = nn.Identity()
     if hasattr(mod, "convs"):
         for blk in mod.convs:
-            for cname, bname in (("c1", "n1"), ("c2", "n2"), ("p1", "n1"), ("p3", "n3"), ("c3", "n3"), ("p4", "n4")):
+            pairs = (("dw", "n1"), ("p2", "n2")) if hasattr(blk, "dw") else (("c1", "n1"), ("c2", "n2"), ("p1", "n1"), ("p3", "n3"), ("c3", "n3"), ("p4", "n4"))
+            for cname, bname in pairs:
                 if hasattr(blk, cname) and hasattr(blk, bname):
                     c_m, b_m = getattr(blk, cname), getattr(blk, bname)
                     if isinstance(c_m, nn.Conv2d) and isinstance(b_m, nn.BatchNorm2d):
@@ -321,12 +322,13 @@ class NativeUciRunner:
             pol_softcap = float(ckpt.get("pol_softcap", args.get("pol_softcap", 0.0)))
             use_unrect = bool(ckpt.get("unrect_conv", args.get("unrect_conv", False)))
             use_opt_pol = bool(args.get("opt_pol_aux", False)) or any("opt_pol_q" in k for k in state.keys())
+            use_pv2 = bool(args.get("pv2_aux", False)) or any("pv2_q" in k for k in state.keys())
             core = build_model(
                 arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp,
                 use_err_head=use_err, use_st_val=use_st, use_fut2_aux=use_fut2, use_tac2_aux=use_tac2,
                 use_hl_gauss=use_hl, global_stem=use_gstem,
                 x0_skips=use_x0, relu2_ffn=use_relu2, pol_softcap=pol_softcap,
-                unrect_conv=use_unrect, use_opt_pol_aux=use_opt_pol,
+                unrect_conv=use_unrect, use_opt_pol_aux=use_opt_pol, use_pv2_aux=use_pv2,
             ).cuda()
             core.load_state_dict(state)
         infer_dtype = torch.float16 if (self.fp16 and not self.fp8) else torch.bfloat16

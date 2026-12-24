@@ -7,18 +7,66 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <omp.h>
 #include <string>
+#include <sys/mman.h>
+#include <type_traits>
 #include <vector>
 
 #include "chess.hpp"
 
 namespace fast_rl {
+
+// Hugepage-backed POD vector (eliminates 4KB TLB thrashing on large arenas/caches)
+template <typename T>
+class PodVec {
+  static_assert(std::is_trivially_copyable_v<T>);
+  T* data_ = nullptr;
+  size_t size_ = 0;
+  size_t cap_ = 0;
+
+public:
+  PodVec() = default;
+  ~PodVec() { std::free(data_); }
+  PodVec(const PodVec&) = delete;
+  PodVec& operator=(const PodVec&) = delete;
+
+  inline T* data() noexcept { return data_; }
+  inline const T* data() const noexcept { return data_; }
+  inline size_t size() const noexcept { return size_; }
+  inline T& operator[](size_t i) noexcept { return data_[i]; }
+  inline const T& operator[](size_t i) const noexcept { return data_[i]; }
+
+  void resize_zero(size_t n) {
+    if (n > cap_) {
+      size_t bytes = n * sizeof(T);
+      T* p = nullptr;
+      if (bytes >= (2ULL << 20)) {
+        void* vp = nullptr;
+        if (posix_memalign(&vp, 2ULL << 20, bytes) == 0 && vp) {
+          p = static_cast<T*>(vp);
+          madvise(p, bytes, MADV_HUGEPAGE);
+        }
+      }
+      if (!p) {
+        p = static_cast<T*>(std::malloc(bytes));
+        if (!p) std::abort();
+      }
+      std::free(data_);
+      data_ = p;
+      cap_ = n;
+    }
+    size_ = n;
+    if (n > 0) std::memset(data_, 0, n * sizeof(T));
+  }
+};
 
 static constexpr int MAX_LEGAL = 218;
 static constexpr int MAX_POLICY_SPARSE = 64;
@@ -91,8 +139,12 @@ struct alignas(8) TrainSample {
   uint64_t tac2[6];                       // 48 bytes: 6 pure-rules tactical bitboards in STM POV
   uint8_t  future_board_2[64];            // 64 bytes: occupancy +2 plies ahead in STM POV (0=empty, 1..6=ours, 7..12=theirs)
   uint8_t  has_fut2;                      // 1 if t + 2 < T, else 0
-  uint8_t  pad[7];
+  uint8_t  has_pv2_move;                  // 1 if t + 2 < T, else 0
+  uint16_t pv2_move_flat;                 // 0..4095 (fr_pov*64 + to_pov) of own played move at ply t+2 in ply t's STM POV
+  uint8_t  pad[4];
 };
+static_assert(sizeof(TrainSample) == 1112, "TrainSample size must remain 1112 bytes");
+static_assert(offsetof(TrainSample, pv2_move_flat) == offsetof(TrainSample, has_fut2) + 2, "TrainSample pv2_move_flat alignment");
 
 struct alignas(8) SelfPlayStats {
   uint64_t total_evals;
@@ -220,6 +272,8 @@ struct SavedPos {
   uint8_t has_fut2 = 0;
   uint16_t opp_move_flat = 0;
   uint8_t has_opp_move = 0;
+  uint16_t pv2_move_flat = 0;
+  uint8_t has_pv2_move = 0;
   uint8_t piece_bucket = 1;
 };
 
@@ -291,10 +345,14 @@ struct GameSlot {
   bool has_prev = false;
   uint64_t hash_hist[MAX_GAME_PLIES + 64]{};
   int hist_len = 0;
+  uint64_t hist_bloom[4]{};
+  bool hist_has_dup = false;
 
-  std::vector<MNode> pool;
+  MNode* pool = nullptr;
   uint32_t root_idx = 0;
   uint32_t pool_used = 0;
+  std::vector<MNode> compact_tmp;
+  std::vector<uint32_t> compact_q;
 
   // Move search state
   bool move_active = false;
@@ -332,6 +390,7 @@ struct GameSlot {
   uint8_t leaf_r0 = 0;
   uint8_t leaf_r1 = 0;
   Move leaf_moves[MAX_LEGAL]{};
+  uint16_t leaf_lc0[MAX_LEGAL]{};
   int leaf_num_moves = 0;
 
   // Game trajectory
@@ -339,8 +398,29 @@ struct GameSlot {
   Rng rng;
 
   GameSlot() {
-    pool.resize(NODE_POOL_CAP);
     traj.reserve(MAX_GAME_PLIES);
+  }
+
+  inline void reset_hist(uint64_t h) {
+    hist_len = 1;
+    hash_hist[0] = h;
+    hist_bloom[0] = hist_bloom[1] = hist_bloom[2] = hist_bloom[3] = 0ULL;
+    hist_bloom[(h >> 6) & 3] |= (1ULL << (h & 63));
+    hist_has_dup = false;
+  }
+
+  inline void push_hist(uint64_t h) {
+    if (hist_len < MAX_GAME_PLIES + 60) {
+      uint64_t bit = 1ULL << (h & 63);
+      uint64_t& word = hist_bloom[(h >> 6) & 3];
+      if (!hist_has_dup && (word & bit)) {
+        for (int i = hist_len - 1; i >= 0; --i) {
+          if (hash_hist[i] == h) { hist_has_dup = true; break; }
+        }
+      }
+      word |= bit;
+      hash_hist[hist_len++] = h;
+    }
   }
 
   void clear_tree() {
@@ -351,10 +431,12 @@ struct GameSlot {
     gumbel_init = false;
   }
 
-  int count_reps(uint64_t h, const uint64_t* tree_hashes, int tree_len) const {
+  inline int count_reps(uint64_t h, const uint64_t* tree_hashes, int tree_len) const {
     int c = 0;
-    for (int i = hist_len - 1; i >= 0; --i) {
-      if (hash_hist[i] == h) ++c;
+    if (hist_bloom[(h >> 6) & 3] & (1ULL << (h & 63))) {
+      for (int i = hist_len - 1; i >= 0; --i) {
+        if (hash_hist[i] == h) ++c;
+      }
     }
     for (int i = 0; i < tree_len; ++i) {
       if (tree_hashes[i] == h) ++c;
@@ -370,18 +452,18 @@ struct GameSlot {
     }
     if (pool_used > 8192) {
       // Compact via BFS keeping ONLY visited nodes (plus direct children of visited nodes)
-      std::vector<MNode> tmp;
-      tmp.reserve(2048);
-      std::vector<uint32_t> q_old;
-      q_old.reserve(2048);
-      tmp.push_back(pool[new_root]);
-      tmp[0].first_child = 0;
-      tmp[0].expanded = 0;
-      tmp[0].num_children = 0;
-      q_old.push_back(new_root);
+      compact_tmp.clear();
+      compact_q.clear();
+      if (compact_tmp.capacity() < 2048) compact_tmp.reserve(2048);
+      if (compact_q.capacity() < 2048) compact_q.reserve(2048);
+      compact_tmp.push_back(pool[new_root]);
+      compact_tmp[0].first_child = 0;
+      compact_tmp[0].expanded = 0;
+      compact_tmp[0].num_children = 0;
+      compact_q.push_back(new_root);
       size_t head = 0;
-      while (head < q_old.size()) {
-        uint32_t old_u = q_old[head];
+      while (head < compact_q.size()) {
+        uint32_t old_u = compact_q[head];
         uint32_t new_u = static_cast<uint32_t>(head);
         ++head;
         const MNode& old_nd = pool[old_u];
@@ -389,22 +471,22 @@ struct GameSlot {
         uint16_t nc = old_nd.num_children;
         // Only expand children if this node was actually visited (>=2 or is root) and space permits
         if (old_nd.expanded && fc && nc && (new_u == 0 || old_nd.visits >= 2) &&
-            tmp.size() + nc < 8192) {
-          tmp[new_u].first_child = static_cast<uint32_t>(tmp.size());
-          tmp[new_u].num_children = nc;
-          tmp[new_u].expanded = 1;
+            compact_tmp.size() + nc < 8192) {
+          compact_tmp[new_u].first_child = static_cast<uint32_t>(compact_tmp.size());
+          compact_tmp[new_u].num_children = nc;
+          compact_tmp[new_u].expanded = 1;
           for (uint16_t i = 0; i < nc; ++i) {
             MNode ch = pool[fc + i];
             ch.first_child = 0;
             ch.expanded = 0;
             ch.num_children = 0;
-            tmp.push_back(ch);
-            q_old.push_back(fc + i);
+            compact_tmp.push_back(ch);
+            compact_q.push_back(fc + i);
           }
         }
       }
-      std::memcpy(pool.data(), tmp.data(), tmp.size() * sizeof(MNode));
-      pool_used = static_cast<uint32_t>(tmp.size());
+      std::memcpy(pool, compact_tmp.data(), compact_tmp.size() * sizeof(MNode));
+      pool_used = static_cast<uint32_t>(compact_tmp.size());
       root_idx = 0;
       root_noise_applied = false;
       gumbel_init = false;
@@ -420,6 +502,7 @@ struct GameSlot {
 struct Engine {
   SelfPlayConfig cfg;
   std::vector<GameSlot> games;
+  PodVec<MNode> pool_arena;
 
   // Curriculum FEN pools (strictly grouped by board piece_count — ZERO metadata!)
   std::vector<std::string> fens_end;  // <= 8 pieces
@@ -428,7 +511,7 @@ struct Engine {
   float p_end = 0.0f, p_mid = 0.0f, p_open = 0.0f, p_start = 1.0f;
 
   // Sample output ring buffer (lock-free-ish batch append after OpenMP)
-  std::vector<TrainSample> sample_queue;
+  PodVec<TrainSample> sample_queue;
   size_t sample_cap = 262144;
   size_t sq_head = 0, sq_tail = 0, sq_count = 0;
   std::vector<std::vector<TrainSample>> thread_samples;
@@ -436,9 +519,9 @@ struct Engine {
   // Sharp position ring pools for Buffer-Forked Self-Play & Selective Deep Root Re-Evaluation
   static constexpr size_t SAVED_CAP = 65536;
   static constexpr size_t ALT_CAP = 32768;
-  std::vector<SavedPos> saved_pool;
+  PodVec<SavedPos> saved_pool;
   size_t saved_write = 0, saved_size = 0;
-  std::vector<AltForkPos> alt_pool;
+  PodVec<AltForkPos> alt_pool;
   size_t alt_write = 0, alt_size = 0;
   std::vector<std::vector<SavedPos>> thread_saved;
   std::vector<std::vector<AltForkPos>> thread_alt;
@@ -461,8 +544,14 @@ struct Engine {
     uint16_t num_legal = 0;
     uint16_t q_probs[128]{};
   };
-  std::vector<SpCacheEntry> nn_cache;
+  PodVec<SpCacheEntry> nn_cache;
   uint32_t cache_gen = 1;
+
+  // Pre-allocated wave scratch & reciprocal LUTs
+  std::vector<uint8_t> needs_buf;
+  std::vector<SelfPlayStats> thread_stats_buf;
+  float inv_1p[1024]{};
+  float inv_n[1024]{};
 
   // Bank over-provisioning cap (0 = unlimited G)
   int max_batch = 0;
@@ -475,14 +564,22 @@ struct Engine {
     T(); // force table init single-threaded
     int nt = std::max(1, cfg.num_threads);
     omp_set_num_threads(nt);
+    for (int i = 0; i < 1024; ++i) {
+      inv_1p[i] = 1.0f / (1.0f + (float)i);
+      inv_n[i] = (i > 0) ? (1.0f / (float)i) : 0.0f;
+    }
+    pool_arena.resize_zero((size_t)num_games * NODE_POOL_CAP);
     thread_samples.resize(nt);
     thread_saved.resize(nt);
     thread_alt.resize(nt);
-    sample_queue.resize(sample_cap);
-    saved_pool.resize(SAVED_CAP);
-    alt_pool.resize(ALT_CAP);
-    nn_cache.resize(SP_CACHE_SIZE);
+    needs_buf.resize(num_games, 0);
+    thread_stats_buf.resize(nt);
+    sample_queue.resize_zero(sample_cap);
+    saved_pool.resize_zero(SAVED_CAP);
+    alt_pool.resize_zero(ALT_CAP);
+    nn_cache.resize_zero(SP_CACHE_SIZE);
     for (int i = 0; i < num_games; ++i) {
+      games[i].pool = pool_arena.data() + (size_t)i * NODE_POOL_CAP;
       games[i].rng.seed(cfg.seed ^ (uint64_t(i + 1) * 0x9E3779B97F4A7C15ULL));
       reset_game(games[i]);
     }
@@ -491,7 +588,7 @@ struct Engine {
   void clear_cache() {
     ++cache_gen;
     if (cache_gen == 0) {
-      for (auto& e : nn_cache) e.gen = 0;
+      for (size_t i = 0; i < nn_cache.size(); ++i) nn_cache[i].gen = 0;
       cache_gen = 1;
     }
   }
@@ -547,8 +644,7 @@ struct Engine {
       g.root_board = sp.board;
       g.prev_board = sp.prev_board;
       g.has_prev = sp.has_prev;
-      g.hist_len = 1;
-      g.hash_hist[0] = g.root_board.hash;
+      g.reset_hist(g.root_board.hash);
       g.clear_tree();
       g.move_active = false;
       g.waiting_nn = false;
@@ -574,8 +670,7 @@ struct Engine {
         g.prev_board = sp.prev_board;
         g.has_prev = sp.has_prev;
       }
-      g.hist_len = 1;
-      g.hash_hist[0] = g.root_board.hash;
+      g.reset_hist(g.root_board.hash);
       g.clear_tree();
       g.move_active = false;
       g.waiting_nn = false;
@@ -604,8 +699,7 @@ struct Engine {
     else g.root_board.set_startpos();
 
     g.has_prev = false;
-    g.hist_len = 1;
-    g.hash_hist[0] = g.root_board.hash;
+    g.reset_hist(g.root_board.hash);
     g.clear_tree();
     g.move_active = false;
     g.waiting_nn = false;
@@ -823,14 +917,28 @@ struct Engine {
 
     int best_i = 0;
     float best_s = -1e9f;
+    float c_sqrt_n = c * sqrt_n;
+    const MNode* __restrict children = g.pool + fc;
     for (int i = 0; i < nc; ++i) {
-      const MNode& ch = g.pool[fc + i];
+      const MNode& ch = children[i];
+      uint32_t v = ch.visits;
       float q;
-      if (ch.term_state == -1) q = 1.50f - 0.002f * (float)ch.mate_ply;
-      else if (ch.term_state == 1) q = -1.50f + 0.001f * (float)ch.mate_ply;
-      else q = (ch.visits > 0) ? (-ch.wl_sum / ch.visits) : fpu;
-      float ucb = c * ch.prior * sqrt_n / (1.0f + (float)ch.visits);
-      float s = q + ucb;
+      if (__builtin_expect(ch.term_state == 0, 1)) {
+        if (v > 0) {
+          float inv_v = (v < 1024u) ? inv_n[v] : (1.0f / (float)v);
+          q = -ch.wl_sum * inv_v;
+        } else {
+          q = fpu;
+        }
+      } else if (ch.term_state == -1) {
+        q = 1.50f - 0.002f * (float)ch.mate_ply;
+      } else if (ch.term_state == 1) {
+        q = -1.50f + 0.001f * (float)ch.mate_ply;
+      } else {
+        q = (v > 0) ? (-ch.wl_sum * ((v < 1024u) ? inv_n[v] : (1.0f / (float)v))) : fpu;
+      }
+      float inv_d = (v < 1024u) ? inv_1p[v] : (1.0f / (1.0f + (float)v));
+      float s = q + c_sqrt_n * ch.prior * inv_d;
       if (s > best_s) {
         best_s = s;
         best_i = i;
@@ -956,7 +1064,8 @@ struct Engine {
             }
             // Fall through directly into expanded-node descent without GPU eval!
           } else {
-            uint8_t cur_r0 = (g.count_reps(b.hash, tree_hashes, tree_h_len) >= 2) ? 1 : 0;
+            // If path_len > 1, is_rep_draw already guaranteed count_reps(b.hash) < 2!
+            uint8_t cur_r0 = (g.path_len == 1 && g.hist_has_dup && g.count_reps(b.hash, nullptr, 0) >= 2) ? 1 : 0;
             uint8_t cur_r1 = (has_prev && g.count_reps(prev.hash, tree_hashes, std::max(0, tree_h_len - 1)) >= 2) ? 1 : 0;
             // Probe per-bank Zobrist NNCache (read-only during OpenMP -> 100% thread-safe!)
             // Skip cache when repetition planes are active so rep-flagged evals never alias non-rep entries
@@ -1294,6 +1403,8 @@ struct Engine {
       std::memcpy(smp.future_board_2, g.reeval_src.future_board_2, 64);
       std::memcpy(smp.tac2, g.reeval_src.tac2, 6 * sizeof(uint64_t));
       smp.has_fut2 = g.reeval_src.has_fut2;
+      smp.has_pv2_move = g.reeval_src.has_pv2_move;
+      smp.pv2_move_flat = g.reeval_src.pv2_move_flat;
       smp.opp_move_flat = g.reeval_src.opp_move_flat;
       smp.has_opp_move = g.reeval_src.has_opp_move;
 
@@ -1433,7 +1544,7 @@ struct Engine {
     g.prev_board = g.root_board;
     g.has_prev = true;
     g.root_board.make_move(chosen_mv);
-    if (g.hist_len < MAX_GAME_PLIES + 60) g.hash_hist[g.hist_len++] = g.root_board.hash;
+    g.push_hist(g.root_board.hash);
 
     // 7. Check game termination (mate, stalemate, 50-move, 3-fold, insuff mat, resign, max_plies)
     bool game_over = false;
@@ -1441,9 +1552,10 @@ struct Engine {
     bool ended_mate = false, ended_resign = false, ended_maxply = false;
     bool ended_stale = false, ended_50 = false, ended_insuf = false, ended_rep = false;
 
-    Move next_legal[MAX_LEGAL];
-    int n_next = g.root_board.gen_legal(next_legal);
-    if (n_next == 0) {
+    bool has_legal = (g.pool[next_root].expanded && g.pool[next_root].num_children > 0)
+                     ? true
+                     : g.root_board.has_any_legal_move();
+    if (!has_legal) {
       game_over = true;
       if (g.root_board.in_check()) {
         // Side to move is checkmated -> previous side won!
@@ -1591,12 +1703,20 @@ struct Engine {
         fb.export_squares_pov(pr.stm, smp.future_board);
 
         // Short-horizon future board (+2 plies ahead in ply t's STM POV, masked by has_fut2)
+        // +2-ply own-continuation move in ply t's STM POV (t+2 has same STM as t!)
         if (t + 2 < T) {
           g.traj[t + 2].raw_board.export_squares_pov(pr.stm, smp.future_board_2);
           smp.has_fut2 = 1;
+          Move pm2(g.traj[t + 2].played_move_data);
+          int pfr = (pr.stm == BLACK) ? (pm2.from() ^ 56) : pm2.from();
+          int pto = (pr.stm == BLACK) ? (pm2.to() ^ 56) : pm2.to();
+          smp.pv2_move_flat = (uint16_t)(pfr * 64 + pto);
+          smp.has_pv2_move = 1;
         } else {
           std::memset(smp.future_board_2, 0, 64);
           smp.has_fut2 = 0;
+          smp.pv2_move_flat = 0;
+          smp.has_pv2_move = 0;
         }
 
         // 6 pure-rules tactical planes (multi-attacker & hanging pieces, zero inference cost!)
@@ -1643,6 +1763,8 @@ struct Engine {
             std::memcpy(sp.future_board_2, smp.future_board_2, 64);
             std::memcpy(sp.tac2, smp.tac2, 6 * sizeof(uint64_t));
             sp.has_fut2 = smp.has_fut2;
+            sp.has_pv2_move = smp.has_pv2_move;
+            sp.pv2_move_flat = smp.pv2_move_flat;
             sp.opp_move_flat = smp.opp_move_flat;
             sp.has_opp_move = smp.has_opp_move;
             sp.piece_bucket = smp.piece_bucket;
@@ -1664,7 +1786,7 @@ struct Engine {
   int step_select(PackedBoard* out_boards, uint16_t* out_legal_idx, uint16_t* out_legal_cnt,
                   int32_t* out_game_ids) {
     int G = (int)games.size();
-    std::vector<int> needs(G, 0);
+    std::memset(needs_buf.data(), 0, (size_t)G);
 
     uint64_t sum_cache_hits = 0;
     #pragma omp parallel for schedule(guided, 16) reduction(+:sum_cache_hits)
@@ -1672,7 +1794,7 @@ struct Engine {
       GameSlot& g = games[i];
       g.waiting_nn = false;
       if (select_one_leaf(g, sum_cache_hits)) {
-        needs[i] = 1;
+        needs_buf[i] = 1;
       }
     }
     stats.total_evals += sum_cache_hits;
@@ -1686,7 +1808,7 @@ struct Engine {
       int last_pos = start;
       for (int off = 0; off < G; ++off) {
         int idx = (start + off) % G;
-        if (needs[idx]) {
+        if (needs_buf[idx]) {
           if (B < cap) {
             out_game_ids[B++] = idx;
             last_pos = idx;
@@ -1698,11 +1820,12 @@ struct Engine {
       select_cursor = (B > 0) ? ((last_pos + 1) % G) : ((start + cap) % G);
     } else {
       for (int i = 0; i < G; ++i) {
-        if (needs[i]) out_game_ids[B++] = i;
+        if (needs_buf[i]) out_game_ids[B++] = i;
       }
     }
 
     // Parallel pack into contiguous batch arrays
+    // Caller zero-initializes out_legal_idx once; all written entries are valid [0..1857] and masked by legal_cnt
     const bool leaf_tac = (cfg.compute_leaf_tac != 0);
     #pragma omp parallel for schedule(static)
     for (int b = 0; b < B; ++b) {
@@ -1713,17 +1836,17 @@ struct Engine {
       uint16_t* dst = out_legal_idx + (size_t)b * MAX_LEGAL;
       Color stm = g.leaf_board.stm;
       for (int k = 0; k < nm; ++k) {
-        dst[k] = (uint16_t)g.leaf_moves[k].to_lc0_idx(stm);
+        uint16_t idx = (uint16_t)g.leaf_moves[k].to_lc0_idx(stm);
+        dst[k] = idx;
+        g.leaf_lc0[k] = idx;
       }
-      // Pad remaining slots with slot 0 so GPU gather never OOBs
-      uint16_t pad_v = (nm > 0) ? dst[0] : 0;
-      for (int k = nm; k < MAX_LEGAL; ++k) dst[k] = pad_v;
     }
-    // Pad short batch tail directly in C++ so fixed-shape CUDA Graph never reads OOB legal indices
+    // Pad short batch tail safely (slot 0 guaranteed valid, rest already valid [0..1857] and masked)
     if (B > 0 && B < cap) {
-      std::memset(out_legal_idx + (size_t)B * MAX_LEGAL, 0,
-                  (size_t)(cap - B) * MAX_LEGAL * sizeof(uint16_t));
-      for (int b = B; b < cap; ++b) out_legal_cnt[b] = 1;
+      for (int b = B; b < cap; ++b) {
+        out_legal_idx[(size_t)b * MAX_LEGAL] = 0;
+        out_legal_cnt[b] = 1;
+      }
     }
     return B;
   }
@@ -1737,8 +1860,7 @@ struct Engine {
       thread_alt[t].clear();
     }
 
-    std::vector<SelfPlayStats> thread_stats(nt);
-    for (int t = 0; t < nt; ++t) std::memset(&thread_stats[t], 0, sizeof(SelfPlayStats));
+    std::memset(thread_stats_buf.data(), 0, (size_t)nt * sizeof(SelfPlayStats));
 
     // First expand & backprop all B NN-evaluated leaves
     #pragma omp parallel for schedule(guided, 16)
@@ -1759,16 +1881,24 @@ struct Engine {
         nd.num_children = (uint16_t)nm;
         nd.expanded = 1;
         nd.q_leaf = wl;
-        Color stm = g.leaf_board.stm;
 
         bool check_m1 = (cfg.detect_mate_in_1 != 0);
         int mate_found = -1;
+        MNode* __restrict children = g.pool + fc;
         for (int k = 0; k < nm; ++k) {
-          MNode& ch = g.pool[fc + k];
-          std::memset(&ch, 0, sizeof(MNode));
+          MNode& ch = children[k];
+          ch.first_child = 0;
+          ch.num_children = 0;
           ch.move_data = g.leaf_moves[k].data;
-          ch.lc0_idx = (int16_t)g.leaf_moves[k].to_lc0_idx(stm);
+          ch.lc0_idx = (int16_t)g.leaf_lc0[k];
+          ch.term_state = 0;
+          ch.expanded = 0;
+          ch.mate_ply = 0;
           ch.prior = p_row[k];
+          ch.visits = 0;
+          ch.wl_sum = 0.0f;
+          ch.d_sum = 0.0f;
+          ch.q_leaf = 0.0f;
           if (check_m1 && mate_found < 0 && g.leaf_board.gives_checkmate(g.leaf_moves[k])) {
             ch.term_state = -1; // immediate checkmate!
             ch.mate_ply = 0;
@@ -1814,7 +1944,7 @@ struct Engine {
     #pragma omp parallel
     {
       int tid = omp_get_thread_num();
-      SelfPlayStats& loc = thread_stats[tid];
+      SelfPlayStats& loc = thread_stats_buf[tid];
       #pragma omp for schedule(guided, 16)
       for (int i = 0; i < G; ++i) {
         GameSlot& g = games[i];
@@ -1826,7 +1956,7 @@ struct Engine {
 
     // Drain thread-local samples and stats
     for (int t = 0; t < nt; ++t) {
-      const SelfPlayStats& ts = thread_stats[t];
+      const SelfPlayStats& ts = thread_stats_buf[t];
       stats.total_moves += ts.total_moves;
       stats.full_moves  += ts.full_moves;
       stats.total_games += ts.total_games;

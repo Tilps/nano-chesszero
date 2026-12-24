@@ -135,10 +135,14 @@ SAMPLE_DTYPE = np.dtype(
         ("tac2", np.uint64, (6,)),
         ("future_board_2", np.uint8, (64,)),
         ("has_fut2", np.uint8),
-        ("pad", np.uint8, (7,)),
+        ("has_pv2_move", np.uint8),
+        ("pv2_move_flat", np.uint16),
+        ("pad", np.uint8, (4,)),
     ],
     align=True,
 )
+SAMPLE_BYTES = SAMPLE_DTYPE.itemsize
+_SF = {k: (v[1], v[0].itemsize) for k, v in SAMPLE_DTYPE.fields.items()}
 
 
 def load_lib() -> ctypes.CDLL:
@@ -196,6 +200,7 @@ class GpuReplayBuffer:
         use_st_val: bool = False,
         use_fut2_aux: bool = False,
         use_tac2_aux: bool = False,
+        use_pv2_aux: bool = False,
         recency_pow: float = 1.0,
     ):
         self.cap = capacity
@@ -204,6 +209,7 @@ class GpuReplayBuffer:
         self.use_st_val = use_st_val
         self.use_fut2_aux = use_fut2_aux
         self.use_tac2_aux = use_tac2_aux
+        self.use_pv2_aux = use_pv2_aux
         self.recency_pow = float(recency_pow)
         self.board = torch.empty((capacity, PACKED_BYTES), dtype=torch.uint8, device="cuda")
         self.pol_idx = torch.empty((capacity, MAX_POLICY_SPARSE), dtype=torch.uint16, device="cuda")
@@ -222,9 +228,79 @@ class GpuReplayBuffer:
         self.child_q_wt = torch.empty((capacity, MAX_CHILD_Q), dtype=torch.float16, device="cuda")
         self.has_opp_move = torch.empty((capacity,), dtype=torch.uint8, device="cuda")
         self.opp_move_flat = torch.empty((capacity,), dtype=torch.uint16, device="cuda")
+        self.has_pv2_move = torch.empty((capacity,), dtype=torch.uint8, device="cuda") if use_pv2_aux else None
+        self.pv2_move_flat = torch.empty((capacity,), dtype=torch.uint16, device="cuda") if use_pv2_aux else None
+        self._copy_stream = torch.cuda.Stream()
+        self._stage_ev = torch.cuda.Event()
+        self._stage_pending = False
         self.write_pos = 0
         self.size = 0
         self.total_added = 0
+
+    def wait_stage(self) -> None:
+        if self._stage_pending:
+            self._stage_ev.synchronize()
+            self._stage_pending = False
+
+    def _unpack_stage_slice(self, dst_start: int, raw: torch.Tensor) -> None:
+        end = dst_start + raw.shape[0]
+        def _sl(name: str, dt: torch.dtype | None = None):
+            off, sz = _SF[name]
+            t = raw[:, off:off + sz]
+            return t if dt is None else t.view(dt)
+        self.board[dst_start:end].copy_(_sl("board"))
+        self.pol_idx[dst_start:end].copy_(_sl("pol_idx", torch.uint16))
+        self.pol_prob[dst_start:end].copy_(_sl("pol_prob", torch.float32).half())
+        self.has_policy[dst_start:end].copy_(_sl("has_policy").squeeze(1))
+        self.wdl_target[dst_start:end].copy_(_sl("wdl_target", torch.float32).half())
+        self.soft_wdl[dst_start:end].copy_(_sl("soft_wdl", torch.float32).half())
+        if self.st_wdl is not None:
+            self.st_wdl[dst_start:end].copy_(_sl("z_wdl", torch.float32).half())
+        self.mlh[dst_start:end].copy_(_sl("mlh", torch.float32).squeeze(1).half())
+        self.future_board[dst_start:end].copy_(_sl("future_board"))
+        if self.future_board_2 is not None:
+            self.future_board_2[dst_start:end].copy_(_sl("future_board_2"))
+            self.has_fut2[dst_start:end].copy_(_sl("has_fut2").squeeze(1))
+        if self.tac2 is not None:
+            self.tac2[dst_start:end].copy_(_sl("tac2"))
+        self.child_q_idx[dst_start:end].copy_(_sl("child_q_idx", torch.uint16))
+        self.child_q_val[dst_start:end].copy_(_sl("child_q_val", torch.float32).half())
+        self.child_q_wt[dst_start:end].copy_(_sl("child_q_wt", torch.float32).half())
+        self.has_opp_move[dst_start:end].copy_(_sl("has_opp_move").squeeze(1))
+        self.opp_move_flat[dst_start:end].copy_(_sl("opp_move_flat", torch.uint16).squeeze(1))
+        if self.has_pv2_move is not None:
+            self.has_pv2_move[dst_start:end].copy_(_sl("has_pv2_move").squeeze(1))
+            self.pv2_move_flat[dst_start:end].copy_(_sl("pv2_move_flat", torch.uint16).squeeze(1))
+
+    @torch.no_grad()
+    def add_pinned(self, raw_u8_pinned: torch.Tensor, n: int) -> None:
+        """Zero-stall single-DMA H2D transfer on dedicated copy stream + GPU-side struct unpack."""
+        if n == 0:
+            return
+        cur_stream = torch.cuda.current_stream()
+        with torch.cuda.stream(self._copy_stream):
+            d_raw = torch.empty((n, SAMPLE_BYTES), dtype=torch.uint8, device="cuda")
+            d_raw.copy_(raw_u8_pinned[:n], non_blocking=True)
+            self._stage_ev.record(self._copy_stream)
+        d_raw.record_stream(self._copy_stream)
+        d_raw.record_stream(cur_stream)
+        self._stage_pending = True
+        cur_stream.wait_event(self._stage_ev)
+        if n >= self.cap:
+            self._unpack_stage_slice(0, d_raw[-self.cap:])
+            self.write_pos = 0
+            self.size = self.cap
+        else:
+            end = self.write_pos + n
+            if end <= self.cap:
+                self._unpack_stage_slice(self.write_pos, d_raw)
+            else:
+                first = self.cap - self.write_pos
+                self._unpack_stage_slice(self.write_pos, d_raw[:first])
+                self._unpack_stage_slice(0, d_raw[first:])
+            self.write_pos = end % self.cap
+            self.size = min(self.cap, self.size + n)
+        self.total_added += n
 
     def _put_slice(self, dst_start: int, arr: np.ndarray) -> None:
         end = dst_start + len(arr)
@@ -249,6 +325,9 @@ class GpuReplayBuffer:
         self.child_q_wt[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["child_q_wt"])).half(), non_blocking=True)
         self.has_opp_move[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_opp_move"])), non_blocking=True)
         self.opp_move_flat[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["opp_move_flat"])), non_blocking=True)
+        if self.has_pv2_move is not None:
+            self.has_pv2_move[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["has_pv2_move"])), non_blocking=True)
+            self.pv2_move_flat[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["pv2_move_flat"])), non_blocking=True)
 
     @torch.no_grad()
     def add(self, arr: np.ndarray) -> None:
@@ -303,6 +382,8 @@ class GpuReplayBuffer:
             self.future_board_2.index_select(0, idx).to(torch.int64) if self.future_board_2 is not None else None,
             self.has_fut2.index_select(0, idx).float() if self.has_fut2 is not None else None,
             self.tac2.index_select(0, idx) if self.tac2 is not None else None,
+            self.has_pv2_move.index_select(0, idx).float() if self.has_pv2_move is not None else None,
+            self.pv2_move_flat.index_select(0, idx).to(torch.int64) if self.pv2_move_flat is not None else None,
         )
 
 
@@ -375,7 +456,8 @@ class FusedInferSyncer:
 
         if hasattr(dst_infer, "convs") and hasattr(src_train, "convs"):
             for bd, bs in zip(dst_infer.convs, src_train.convs):
-                for cname, bname in (("c1", "n1"), ("c2", "n2"), ("p1", "n1"), ("p3", "n3"), ("c3", "n3"), ("p4", "n4")):
+                pairs = (("dw", "n1"), ("p2", "n2")) if hasattr(bd, "dw") else (("c1", "n1"), ("c2", "n2"), ("p1", "n1"), ("p3", "n3"), ("c3", "n3"), ("p4", "n4"))
+                for cname, bname in pairs:
                     if hasattr(bd, cname) and hasattr(bd, bname):
                         cd, bnd = getattr(bd, cname), getattr(bd, bname)
                         cs, bns = getattr(bs, cname), getattr(bs, bname)
@@ -722,6 +804,14 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         return (0.03, 0.05, 0.46, 0.46, 260, 2.0, 0.35, nf, nF, args.p_full, 16, args.td_lambda)
 
 
+def compute_st_val_weight(frac: float, cd_start: float, base_weight: float = 0.50, cd_min: float = -1.0) -> float:
+    """Linear cooldown decay for st_val aux head weight (cd_min < 0 -> exact constant legacy behavior)."""
+    if cd_min < 0.0 or frac < cd_start:
+        return float(base_weight)
+    cd = min(1.0, max(0.0, (frac - cd_start) / max(1e-6, 1.0 - cd_start)))
+    return float(base_weight + cd * (cd_min - base_weight))
+
+
 def compute_loss(
     out: dict,
     pol_idx: torch.Tensor,
@@ -741,10 +831,14 @@ def compute_loss(
     fut2_target: torch.Tensor | None = None,
     has_fut2: torch.Tensor | None = None,
     tac2_target: torch.Tensor | None = None,
+    has_pv2: torch.Tensor | None = None,
+    pv2_target: torch.Tensor | None = None,
     use_aux: bool = True,
     surprise_alpha: float = 0.0,
     wdl_weight: float = 1.5,
     pol_weight: float = 1.0,
+    st_val_weight: float | torch.Tensor = 0.50,
+    pv2_weight: float = 0.15,
     hl_gauss_weight: float = 0.40,
     hl_edges: torch.Tensor | None = None,
     opt_pol_weight: float = 0.25,
@@ -810,10 +904,15 @@ def compute_loss(
             loss_opp = (opp_ce * has_opp).sum() / has_opp.sum().clamp_min(1.0)
             total = total + 0.15 * loss_opp
 
+        if pv2_target is not None and has_pv2 is not None and "pv2_pol" in out:
+            pv2_ce = F.cross_entropy(out["pv2_pol"].float(), pv2_target, reduction="none")
+            loss_pv2 = (pv2_ce * has_pv2).sum() / has_pv2.sum().clamp_min(1.0)
+            total = total + pv2_weight * loss_pv2
+
         if "st_val" in out and st_wdl is not None:
             log_st = F.log_softmax(out["st_val"].float(), dim=-1)
             loss_st = -(st_wdl * log_st).sum(dim=-1).mean()
-            total = total + 0.50 * loss_st
+            total = total + st_val_weight * loss_st
 
         if "err" in out:
             with torch.no_grad():
@@ -886,6 +985,10 @@ def main():
     ap.add_argument("--opp-aux", action="store_true", help="Predict opponent reply move on ply t+1 as aux head (0ms eval cost)")
     ap.add_argument("--err-head", action="store_true", help="Train self-supervised value error head eval.e for uncertainty_weighting + F4b")
     ap.add_argument("--st-val-aux", action="store_true", help="Train KataGo +10-ply short-term tactical WDL aux head (0ms eval cost)")
+    ap.add_argument("--st-val-weight", type=float, default=0.50, help="Base loss weight for st_val aux head (default 0.50)")
+    ap.add_argument("--st-val-cd-min", type=float, default=-1.0, help="If >=0, linearly decay st_val weight to this min during cooldown (<0=constant legacy)")
+    ap.add_argument("--pv2-aux", action="store_true", help="Predict own +2-ply continuation move as aux head (0ms eval cost, default OFF)")
+    ap.add_argument("--pv2-weight", type=float, default=0.15, help="Loss weight for +2-ply own-continuation move aux head")
     ap.add_argument("--fut2-aux", action="store_true", help="Predict board occupancy +2 plies ahead as aux head (0ms eval cost)")
     ap.add_argument("--tac2-aux", action="store_true", help="Predict 6 pure-rules multi-attack/hanging planes as aux head (0ms eval cost)")
     ap.add_argument("--hl-gauss", action="store_true", help="Train 31-bin HL-Gauss categorical value aux head (0ms eval cost, default OFF)")
@@ -1024,7 +1127,7 @@ def main():
                         use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
                         x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn,
                         pol_softcap=args.pol_softcap, unrect_conv=args.unrect_conv,
-                        use_opt_pol_aux=args.opt_pol_aux).cuda()
+                        use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
     ema_model = copy.deepcopy(model).eval()
@@ -1248,18 +1351,32 @@ def main():
     # 3. Pre-allocate 2-slot ping-pong pinned host & GPU wave buffers + dedicated CUDA stream
     sp_stream = torch.cuda.Stream()
     sp_events = [torch.cuda.Event(), torch.cuda.Event()]
-    h_boards = [torch.empty((B_graph, PACKED_BYTES), dtype=torch.uint8, pin_memory=True) for _ in range(2)]
-    h_legal_idx = [torch.empty((B_graph, MAX_LEGAL), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
-    h_legal_cnt = [torch.empty((B_graph,), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
-    h_game_ids = [torch.empty((B_graph,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
+    h_boards = [torch.zeros((B_graph, PACKED_BYTES), dtype=torch.uint8, pin_memory=True) for _ in range(2)]
+    h_legal_idx = [torch.zeros((B_graph, MAX_LEGAL), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+    h_legal_cnt = [torch.ones((B_graph,), dtype=torch.uint16, pin_memory=True) for _ in range(2)]
+    h_game_ids = [torch.zeros((B_graph,), dtype=torch.int32, pin_memory=True) for _ in range(2)]
     h_legal_probs = [torch.empty((B_graph, MAX_LEGAL), dtype=torch.float32, pin_memory=True) for _ in range(2)]
     h_wdl = [torch.empty((B_graph, 3), dtype=torch.float32, pin_memory=True) for _ in range(2)]
+
+    h_boards_ptr = [t.data_ptr() for t in h_boards]
+    h_legal_idx_ptr = [t.data_ptr() for t in h_legal_idx]
+    h_legal_cnt_ptr = [t.data_ptr() for t in h_legal_cnt]
+    h_game_ids_ptr = [t.data_ptr() for t in h_game_ids]
+    h_legal_probs_ptr = [t.data_ptr() for t in h_legal_probs]
+    h_wdl_ptr = [t.data_ptr() for t in h_wdl]
+    sp_select_fn = lib.sp_step_select
+    sp_backprop_fn = lib.sp_step_backprop
+    sp_pop_fn = lib.sp_pop_samples
 
     d_boards = [torch.empty((B_graph, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
     d_legal_idx = [torch.empty((B_graph, MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
     d_legal_cnt = [torch.empty((B_graph,), dtype=torch.uint16, device="cuda") for _ in range(2)]
 
-    pop_buf = np.empty(65536, dtype=SAMPLE_DTYPE)
+    pop_cap = 65536
+    pop_raw = torch.empty((pop_cap, SAMPLE_BYTES), dtype=torch.uint8, pin_memory=True)
+    pop_raw_ptr = pop_raw.data_ptr()
+    pop_staged = 0
+    pop_flush_min = max(512, args.batch_size // 2)
     replay = GpuReplayBuffer(
         capacity=args.replay_cap,
         min_window=32_768,
@@ -1267,8 +1384,12 @@ def main():
         use_st_val=args.st_val_aux,
         use_fut2_aux=args.fut2_aux,
         use_tac2_aux=args.tac2_aux,
+        use_pv2_aux=args.pv2_aux,
         recency_pow=args.replay_recency_pow,
     )
+    loss_compiled = torch.compile(compute_loss)
+    st_val_w_gpu = torch.tensor(args.st_val_weight, device="cuda", dtype=torch.float32)
+    last_st_val_w = float(args.st_val_weight)
 
     sp_graphs = [None, None]
 
@@ -1438,7 +1559,7 @@ def main():
                     use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
                     use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
                     x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
-                    unrect_conv=args.unrect_conv, use_opt_pol_aux=args.opt_pol_aux,
+                    unrect_conv=args.unrect_conv, use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -1460,6 +1581,7 @@ def main():
                 infer_model, infer_syncer, ema_updater, train_compiled, fused_infer_mod, infer_compiled, opt = build_runtime(
                     model, ema_model, lr_mult=grow_lr_mult
                 )
+                loss_compiled = torch.compile(compute_loss)
                 capture_sp_graphs()
                 for e in engs:
                     lib.sp_clear_cache(e)
@@ -1471,51 +1593,69 @@ def main():
                 )
 
             # ---- A. Persistent 2-Bank Ping-Pong Async Self-Play Burst (4 half-waves if --sp-interleave else 16) ----
+            # Enqueue cur_slot BEFORE syncing prev_slot so sp_stream runs 100% back-to-back with ZERO GPU bubble!
             t0 = time.perf_counter()
             n_half_waves = 4 if args.sp_interleave else 16
-            for _ in range(n_half_waves):
-                cur_slot = next_slot
-                next_slot ^= 1
-                # CPU selects leaves for cur_slot WHILE GPU evaluates inflight_slot!
-                ts0 = time.perf_counter()
-                B_cur = lib.sp_step_select(
-                    engs[cur_slot], h_boards[cur_slot].data_ptr(), h_legal_idx[cur_slot].data_ptr(),
-                    h_legal_cnt[cur_slot].data_ptr(), h_game_ids[cur_slot].data_ptr(),
-                )
-                t_sel_acc += time.perf_counter() - ts0
-                prev_slot = inflight_slot
-                prev_B = inflight_B
-                # Wait for prev_slot GPU eval, then immediately launch cur_slot on GPU!
-                if prev_slot >= 0 and prev_B > 0:
-                    tw0 = time.perf_counter()
-                    sp_events[prev_slot].synchronize()
-                    t_gpuw_acc += time.perf_counter() - tw0
-                if B_cur > 0:
-                    launch_sp_gpu(cur_slot, B_cur)
-                    inflight_slot = cur_slot
-                    inflight_B = B_cur
-                else:
-                    inflight_slot = -1
-                    inflight_B = 0
-                # CPU backprops prev_slot WHILE GPU evaluates cur_slot!
-                if prev_slot >= 0 and prev_B > 0:
-                    tb0 = time.perf_counter()
-                    lib.sp_step_backprop(
-                        engs[prev_slot], prev_B, h_game_ids[prev_slot].data_ptr(),
-                        h_legal_probs[prev_slot].data_ptr(), h_wdl[prev_slot].data_ptr(),
+            with torch.cuda.stream(sp_stream):
+                for _ in range(n_half_waves):
+                    cur_slot = next_slot
+                    next_slot ^= 1
+                    # CPU selects leaves for cur_slot WHILE GPU evaluates inflight_slot!
+                    ts0 = time.perf_counter()
+                    B_cur = sp_select_fn(
+                        engs[cur_slot], h_boards_ptr[cur_slot], h_legal_idx_ptr[cur_slot],
+                        h_legal_cnt_ptr[cur_slot], h_game_ids_ptr[cur_slot],
                     )
-                    t_bp_acc += time.perf_counter() - tb0
+                    t_sel_acc += time.perf_counter() - ts0
+                    prev_slot = inflight_slot
+                    prev_B = inflight_B
+                    # Enqueue cur_slot onto sp_stream BEFORE waiting for prev_slot (zero GPU idle gap!)
+                    if B_cur > 0:
+                        g = sp_graphs[cur_slot]
+                        if g is not None:
+                            g.replay()
+                            sp_events[cur_slot].record(sp_stream)
+                        else:
+                            launch_sp_gpu(cur_slot, B_cur)
+                        inflight_slot = cur_slot
+                        inflight_B = B_cur
+                    else:
+                        inflight_slot = -1
+                        inflight_B = 0
+                    # Wait for prev_slot GPU eval, then CPU backprops prev_slot WHILE GPU evaluates cur_slot!
+                    if prev_slot >= 0 and prev_B > 0:
+                        tw0 = time.perf_counter()
+                        sp_events[prev_slot].synchronize()
+                        t_gpuw_acc += time.perf_counter() - tw0
+                        tb0 = time.perf_counter()
+                        sp_backprop_fn(
+                            engs[prev_slot], prev_B, h_game_ids_ptr[prev_slot],
+                            h_legal_probs_ptr[prev_slot], h_wdl_ptr[prev_slot],
+                        )
+                        t_bp_acc += time.perf_counter() - tb0
             t_sp_acc += time.perf_counter() - t0
 
-            # Drain completed samples from BOTH banks into GPU VRAM replay buffer
+            # Drain completed samples from BOTH banks into pinned pop_raw; flush in >=512 chunks via single DMA + GPU unpack!
             tp0 = time.perf_counter()
+            if pop_staged == 0:
+                replay.wait_stage()
             for e in engs:
                 while True:
-                    n_pop = lib.sp_pop_samples(e, pop_buf.ctypes.data, len(pop_buf))
+                    rem = pop_cap - pop_staged
+                    if rem <= 0:
+                        replay.add_pinned(pop_raw, pop_staged)
+                        pending_new_samples += pop_staged
+                        replay.wait_stage()
+                        pop_staged = 0
+                        rem = pop_cap
+                    n_pop = sp_pop_fn(e, pop_raw_ptr + pop_staged * SAMPLE_BYTES, rem)
                     if n_pop == 0:
                         break
-                    replay.add(pop_buf[:n_pop])
-                    pending_new_samples += n_pop
+                    pop_staged += n_pop
+            if pop_staged > 0 and (pop_staged >= pop_flush_min or replay.size < 4096):
+                replay.add_pinned(pop_raw, pop_staged)
+                pending_new_samples += pop_staged
+                pop_staged = 0
             t_pop_acc += time.perf_counter() - tp0
 
             # ---- B. Zero-Stall GPU Training Steps ----
@@ -1531,6 +1671,10 @@ def main():
 
                 model.train()
                 cd_start = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
+                eff_st_val_w = compute_st_val_weight(frac, cd_start, args.st_val_weight, args.st_val_cd_min)
+                if eff_st_val_w != last_st_val_w:
+                    st_val_w_gpu.fill_(eff_st_val_w)
+                    last_st_val_w = eff_st_val_w
                 for _ in range(n_steps):
                     base_lr_s = compute_cooldown_lr_scale(frac, cd_start, args.lr_sched)
                     lr_s = base_lr_s * ((grad_steps + 1) / 200.0) if grad_steps < 200 else base_lr_s
@@ -1544,7 +1688,7 @@ def main():
 
                     (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                      mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t,
-                     fut2_t, has_fut2_t, tac2_raw) = replay.sample_tensors(args.batch_size)
+                     fut2_t, has_fut2_t, tac2_raw, has_pv2, pv2_t) = replay.sample_tensors(args.batch_size)
                     x_in = unpacker(b_raw, dtype=torch.bfloat16)
                     if is_nhwc:
                         x_in = x_in.to(memory_format=torch.channels_last)
@@ -1554,15 +1698,18 @@ def main():
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                         out = train_compiled(x_in)
-                    loss, lvec = compute_loss(
+                    loss, lvec = loss_compiled(
                         out, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                         mlh_t, fut_t, cq_idx, cq_val, cq_wt,
                         tac_target=tac_t, has_opp=has_opp, opp_target=opp_t,
                         fut2_target=fut2_t, has_fut2=has_fut2_t, tac2_target=tac2_t,
+                        has_pv2=has_pv2, pv2_target=pv2_t,
                         use_aux=(not args.no_aux),
                         surprise_alpha=args.surprise_weight,
                         wdl_weight=args.wdl_weight,
                         pol_weight=args.pol_weight,
+                        st_val_weight=st_val_w_gpu,
+                        pv2_weight=args.pv2_weight,
                         hl_gauss_weight=args.hl_gauss_weight,
                         hl_edges=hl_edges,
                         opt_pol_weight=args.opt_pol_weight,
