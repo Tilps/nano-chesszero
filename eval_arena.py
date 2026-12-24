@@ -74,8 +74,8 @@ def make_engine_spec(
     nodes: int,
     tc: str,
     minibatch: int = 128,
-    pst: float = 1.45,
-    vst: float = 0.90,
+    pst: float = 1.30,
+    vst: float = 0.78,
     extra_args: str = "",
     uci_engine: str = UCI_ENGINE,
 ) -> list[str]:
@@ -147,8 +147,8 @@ def run_match_vs_sf(
     concurrency: int = 1,
     pgn_out: str | None = None,
     minibatch: int = 128,
-    pst: float = 1.45,
-    vst: float = 0.90,
+    pst: float = 1.30,
+    vst: float = 0.78,
     extra_args: str = "",
     sf_name: str | None = None,
     sf_threads: int = 1,
@@ -221,8 +221,8 @@ def run_h2h(
     concurrency: int = 2,
     pgn_out: str | None = None,
     minibatch: int = 128,
-    pst: float = 1.45,
-    vst: float = 0.90,
+    pst: float = 1.30,
+    vst: float = 0.78,
     extra_args: str = "",
     extra_args2: str | None = None,
     uci_engine1: str = UCI_ENGINE,
@@ -300,8 +300,8 @@ def main():
     ap.add_argument("--rounds", type=int, default=10, help="Number of opening pairs (2 games per round)")
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--minibatch", type=int, default=128)
-    ap.add_argument("--pst", type=float, default=1.45)
-    ap.add_argument("--vst", type=float, default=0.90)
+    ap.add_argument("--pst", type=float, default=1.30)
+    ap.add_argument("--vst", type=float, default=0.78)
     ap.add_argument("--extra-args", default="")
     ap.add_argument("--extra-args2", default=None, help="Optional extra UCI args for M2 (defaults to --extra-args if omitted)")
     ap.add_argument("--pgn-out", default=None)
