@@ -383,6 +383,7 @@ class HybridConvAttnNet(nn.Module):
         pol_adapter: bool = False,
         zero_se_bias: bool = False,
         x0_skips: bool = False,
+        val_res: bool = False,
         relu2_ffn: bool = False,
         pol_softcap: float = 0.0,
         unrect_conv: bool = False,
@@ -407,6 +408,7 @@ class HybridConvAttnNet(nn.Module):
         self.attn_val_head = attn_val_head
         self.pol_adapter = pol_adapter
         self.x0_skips = x0_skips
+        self.val_res = bool(val_res or x0_skips)
         self.relu2_ffn = relu2_ffn
         self.pol_softcap = float(pol_softcap)
         self.unrect_conv = unrect_conv
@@ -446,8 +448,8 @@ class HybridConvAttnNet(nn.Module):
                 self.conv_beta = nn.Parameter(torch.zeros(n_conv))
             if n_conv // 2 > 0:
                 self.unet_gamma = nn.Parameter(torch.zeros(n_conv // 2))
-            if n_attn >= 2:
-                self.val_res_lambda = nn.Parameter(torch.zeros(n_attn - 1))
+        if self.val_res and n_attn >= 2:
+            self.val_res_lambda = nn.Parameter(torch.zeros(n_attn - 1))
         self.norm_f = RMSNorm(c)
 
         # Main heads
@@ -555,8 +557,16 @@ class HybridConvAttnNet(nn.Module):
         if self.conv_to_attn is not None:
             t = self.conv_to_attn(t)      # [B, 64, C]
         t = t + self.pos_emb              # [B, 64, C]
-        for ab in self.attns:
-            t = ab(t)
+        if self.val_res and len(self.attns) >= 2:
+            v0 = None
+            for i, ab in enumerate(self.attns):
+                if i == 0:
+                    t, v0 = ab(t, return_v=True)
+                else:
+                    t = ab(t, v0=v0, val_res_lambda=self.val_res_lambda[i - 1])
+        else:
+            for ab in self.attns:
+                t = ab(t)
         return self.norm_f(t)
 
     def _value_trunk(self, t: torch.Tensor) -> torch.Tensor:
@@ -745,7 +755,7 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
                 use_fut2_aux: bool = False, use_tac2_aux: bool = False,
                 use_hl_gauss: bool = False, global_stem: bool = False,
                 attn_val_head: bool = False, pol_adapter: bool = False,
-                x0_skips: bool = False, relu2_ffn: bool = False, pol_softcap: float = 0.0,
+                x0_skips: bool = False, val_res: bool = False, relu2_ffn: bool = False, pol_softcap: float = 0.0,
                 unrect_conv: bool = False, use_opt_pol_aux: bool = False,
                 use_pv2_aux: bool = False, use_opp3_aux: bool = False,
                 use_st4_val: bool = False, use_st20_val: bool = False) -> nn.Module:
@@ -754,7 +764,7 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
               use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
               use_hl_gauss=use_hl_gauss, global_stem=global_stem,
               attn_val_head=attn_val_head, pol_adapter=pol_adapter,
-              x0_skips=x0_skips, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap,
+              x0_skips=x0_skips, val_res=val_res, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap,
               unrect_conv=unrect_conv, use_opt_pol_aux=use_opt_pol_aux,
               use_pv2_aux=use_pv2_aux, use_opp3_aux=use_opp3_aux,
               use_st4_val=use_st4_val, use_st20_val=use_st20_val)
@@ -763,7 +773,7 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
                  use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
                  use_hl_gauss=use_hl_gauss, global_stem=global_stem,
                  attn_val_head=True, pol_adapter=True, zero_se_bias=True,
-                 x0_skips=x0_skips, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap,
+                 x0_skips=x0_skips, val_res=val_res, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap,
                  unrect_conv=unrect_conv, use_opt_pol_aux=use_opt_pol_aux,
                  use_pv2_aux=use_pv2_aux, use_opp3_aux=use_opp3_aux,
                  use_st4_val=use_st4_val, use_st20_val=use_st20_val)
@@ -772,7 +782,7 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
                   use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
                   use_hl_gauss=use_hl_gauss, global_stem=global_stem,
                   attn_val_head=True, pol_adapter=False, zero_se_bias=True,
-                  x0_skips=x0_skips, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap,
+                  x0_skips=x0_skips, val_res=val_res, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap,
                   unrect_conv=unrect_conv, use_opt_pol_aux=use_opt_pol_aux,
                   use_pv2_aux=use_pv2_aux, use_opp3_aux=use_opp3_aux,
                   use_st4_val=use_st4_val, use_st20_val=use_st20_val)

@@ -62,6 +62,7 @@ class MuonAdamW:
         polar_express: bool = False,
         normuon: bool = False,
         normuon_beta2: float = 0.95,
+        moonlight_scale: bool = False,
     ):
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
@@ -110,7 +111,10 @@ class MuonAdamW:
 
         self.shape_groups = []
         for (r, c), idxs in groups.items():
-            aspect = math.sqrt(max(1.0, r / c))
+            if moonlight_scale:
+                aspect = math.sqrt(max(r, c) / 160.0)
+            else:
+                aspect = math.sqrt(max(1.0, r / c))
             self.shape_groups.append((r, c, r > c, aspect, idxs))
 
         self.normuon_v_rows = (

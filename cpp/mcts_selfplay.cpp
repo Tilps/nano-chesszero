@@ -1692,6 +1692,14 @@ struct Engine {
           if (std::fabs(z_wl - soft_wl_t) > cfg.q_blend_swing_thresh) {
             qb = std::clamp(cfg.q_blend_swing_val, 0.0f, 1.0f);
           }
+        } else if (cfg.q_blend_swing_thresh < 0.0f) {
+          // Asymmetric loss-direction blend: when true outcome z turns out significantly worse
+          // than search soft_wl (missed refutation / slow slide into loss), trust z more!
+          float z_wl = z_for_t[0] - z_for_t[2];
+          float soft_wl_t = pr.soft_wdl[0] - pr.soft_wdl[2];
+          if ((soft_wl_t - z_wl) > -cfg.q_blend_swing_thresh) {
+            qb = std::clamp(cfg.q_blend_swing_val, 0.0f, 1.0f);
+          }
         }
         // KataGo +10-ply short-term tactical value target stored in smp.z_wdl (same STM POV since +10 is even!)
         int st_t = t + 10;

@@ -690,6 +690,40 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 96, 96, args.p_full, 5, args.td_lambda)
 
+    if args.schedule == "v17_1h":
+        # High-volume 1h schedule preserving v7's p_mid=0.06 anchor with deeper late N=96 polish for T3-Safe 440k/s
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.05:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.15:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.42:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.65:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.84:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+
+    if args.schedule == "v17_2h":
+        # High-volume 2h schedule for T3-Safe 450k/s: v14_2h base + deeper N=96->128 late polish
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.03:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.10:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.28:
+            return (0.04, 0.00, 0.74, 0.22, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.50:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.86:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+        else:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
+
     if args.schedule == "v16_1h":
         # Clean 1h schedule (exact v7_nomid p_mid=0 after 0.15, late N: 48->64->80 for T3-Safe 480k/s)
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -1078,6 +1112,7 @@ def main():
     ap.add_argument("--global-stem", action="store_true", help="Enable Lc0 BT3/BT4 global-context board embedding stem (default OFF)")
     ap.add_argument("--unrect-conv", action="store_true", help="Unrectified conv residual highway in GlobalPoolSEResBlock (default OFF)")
     ap.add_argument("--x0-skips", action="store_true", help="Enable modded-nanogpt x0/U-Net conv skips + ResFormer value residual (default OFF)")
+    ap.add_argument("--val-res", action="store_true", help="Enable isolated ResFormer v0->v1..vK value residual across attention layers only (default OFF)")
     ap.add_argument("--relu2-ffn", action="store_true", help="Replace SwiGLU with iso-parameter ReLU^2 MLP in ChessAttnBlock (default OFF)")
     ap.add_argument("--pol-softcap", type=float, default=0.0, help="Policy logit softcap (0.0=OFF, e.g. 15.0)")
     ap.add_argument("--play-noise", type=float, default=1.0, help="Gumbel play-noise weight after temp_plies (1.0=standard, 0.2=clean GM play)")
@@ -1111,6 +1146,8 @@ def main():
     ap.add_argument("--soft-beta", type=float, default=3.0, help="Post-hoc SoftTarget softmax temperature beta")
     ap.add_argument("--q-blend-swing-thresh", type=float, default=0.0, help="If >0 and |z_wl - soft_wl| > thresh, override q_blend to --q-blend-swing-val")
     ap.add_argument("--q-blend-swing-val", type=float, default=0.10, help="Override q_blend value on tactical swings")
+    ap.add_argument("--q-blend-asym-thresh", type=float, default=0.0, help="Asymmetric loss-direction Q/Z blend: if >0 and (soft_wl - z_wl) > thresh, override q_blend to --q-blend-asym-val")
+    ap.add_argument("--q-blend-asym-val", type=float, default=0.10, help="Override q_blend value on asymmetric loss-direction surprises")
     ap.add_argument("--sp-cpuct", type=float, default=1.50, help="Self-play internal PUCT c_puct")
     ap.add_argument("--sp-resign-frac", type=float, default=0.0, help="Wall-time frac to enable calibrated resign (0=disabled)")
     ap.add_argument("--sp-resign-thresh", type=float, default=0.95, help="Resign |Q| threshold when enabled")
@@ -1142,6 +1179,7 @@ def main():
     ap.add_argument("--cwd", action="store_true", help="Enable Cautious Weight Decay in MuonAdamW (default OFF)")
     ap.add_argument("--polar-express", action="store_true", help="Use 5-step Polar Express minimax orthogonalization in MuonAdamW (default OFF)")
     ap.add_argument("--normuon", action="store_true", help="Enable NorMuon row-wise neuron normalization in MuonAdamW (default OFF)")
+    ap.add_argument("--muon-moonlight-scale", action="store_true", help="Use Moonlight RMS-matched aspect scaling sqrt(max(r,c)/160) in MuonAdamW (default OFF)")
     ap.add_argument("--muon-mom-warmup", type=int, default=0, help="Warm Muon momentum 0.85->0.95 over N steps from start & post-growth (0=OFF)")
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--wd-adam", type=float, default=1e-4, help="Decoupled weight decay for AdamW parameter groups")
@@ -1153,7 +1191,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_1h", "v17_2h", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
@@ -1185,6 +1223,10 @@ def main():
         if ckpt_x0 and not args.x0_skips:
             print("[RESUME] Adopting checkpoint x0_skips=True", flush=True)
             args.x0_skips = True
+        ckpt_vr = bool(resume_ckpt.get("val_res", ckpt_args.get("val_res", False)))
+        if ckpt_vr and not args.val_res:
+            print("[RESUME] Adopting checkpoint val_res=True", flush=True)
+            args.val_res = True
         ckpt_relu2 = bool(resume_ckpt.get("relu2_ffn", ckpt_args.get("relu2_ffn", False)))
         if ckpt_relu2 and not args.relu2_ffn:
             print("[RESUME] Adopting checkpoint relu2_ffn=True", flush=True)
@@ -1204,7 +1246,7 @@ def main():
                         use_err_head=args.err_head, use_st_val=args.st_val_aux,
                         use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
                         use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
-                        x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn,
+                        x0_skips=args.x0_skips, val_res=args.val_res, relu2_ffn=args.relu2_ffn,
                         pol_softcap=args.pol_softcap, unrect_conv=args.unrect_conv,
                         use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
                         use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux,
@@ -1292,6 +1334,7 @@ def main():
                 val_fc_muon=args.val_fc_muon,
                 polar_express=args.polar_express,
                 normuon=args.normuon,
+                moonlight_scale=args.muon_moonlight_scale,
             )
         else:
             if args.val_wd > 0.0:
@@ -1411,8 +1454,8 @@ def main():
             seed=args.seed + b_idx * 1_000_003,
             deblunder_visit_gate=1 if args.deblunder_visit_gate else 0,
             soft_min_n=max(1, args.soft_min_n),
-            q_blend_swing_thresh=args.q_blend_swing_thresh,
-            q_blend_swing_val=args.q_blend_swing_val,
+            q_blend_swing_thresh=(-args.q_blend_asym_thresh if args.q_blend_asym_thresh > 0.0 else args.q_blend_swing_thresh),
+            q_blend_swing_val=(args.q_blend_asym_val if args.q_blend_asym_thresh > 0.0 else args.q_blend_swing_val),
             gumbel_backweight=1 if args.gumbel_backweight else 0,
             gumbel_tau=args.gumbel_tau,
             gumbel_fresh_max_n=1 if args.gumbel_fresh_max_n else 0,
@@ -1642,7 +1685,7 @@ def main():
                     use_err_head=args.err_head, use_st_val=args.st_val_aux,
                     use_fut2_aux=args.fut2_aux, use_tac2_aux=args.tac2_aux,
                     use_hl_gauss=args.hl_gauss, global_stem=args.global_stem,
-                    x0_skips=args.x0_skips, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
+                    x0_skips=args.x0_skips, val_res=args.val_res, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
                     unrect_conv=args.unrect_conv, use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
                     use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux, use_st20_val=args.st20_val_aux,
                 ).cuda()
@@ -1994,7 +2037,7 @@ def main():
             if args.save_every > 0 and (now - last_save_t >= args.save_every):
                 mins = int(round((now - t_start) / 60.0))
                 torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
-                            "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips),
+                            "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips), "val_res": bool(args.val_res),
                             "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
                             "unrect_conv": bool(args.unrect_conv),
                             "args": vars(args)},
@@ -2007,7 +2050,7 @@ def main():
         calibrate_bn(ema_model, replay, unpacker, is_nhwc, batches=32, batch_size=1024)
         st = get_combined_stats()
         torch.save({"model": model.state_dict(), "ema": ema_model.state_dict(), "steps": grad_steps,
-                    "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips),
+                    "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips), "val_res": bool(args.val_res),
                     "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
                     "unrect_conv": bool(args.unrect_conv),
                     "args": vars(args)},

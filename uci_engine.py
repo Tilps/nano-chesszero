@@ -350,8 +350,9 @@ class NativeUciRunner:
             use_hl = bool(args.get("hl_gauss", False)) or any("hl_val_head" in k for k in state.keys())
             use_gstem = bool(ckpt.get("global_stem", args.get("global_stem", False))) or any("gstem_fc1" in k for k in state.keys())
             use_x0 = bool(ckpt.get("x0_skips", args.get("x0_skips", False))) or any(
-                k in ("conv_alpha", "conv_beta", "unet_gamma", "val_res_lambda") for k in state.keys()
+                k in ("conv_alpha", "conv_beta", "unet_gamma") for k in state.keys()
             )
+            use_val_res = bool(ckpt.get("val_res", args.get("val_res", False))) or ("val_res_lambda" in state)
             use_relu2 = bool(ckpt.get("relu2_ffn", args.get("relu2_ffn", False))) or any(
                 k.startswith("attns.") and k.endswith(".w1.weight") for k in state.keys()
             )
@@ -366,7 +367,7 @@ class NativeUciRunner:
                 arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp,
                 use_err_head=use_err, use_st_val=use_st, use_fut2_aux=use_fut2, use_tac2_aux=use_tac2,
                 use_hl_gauss=use_hl, global_stem=use_gstem,
-                x0_skips=use_x0, relu2_ffn=use_relu2, pol_softcap=pol_softcap,
+                x0_skips=use_x0, val_res=use_val_res, relu2_ffn=use_relu2, pol_softcap=pol_softcap,
                 unrect_conv=use_unrect, use_opt_pol_aux=use_opt_pol, use_pv2_aux=use_pv2,
                 use_opp3_aux=use_opp3, use_st4_val=use_st4, use_st20_val=use_st20,
             ).cuda()
