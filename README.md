@@ -9,7 +9,7 @@
 
 Starting from random weights with **zero external training data, zero engine labels, zero pre-trained networks, and zero handcrafted evaluation**:
 - **1-Hour Rung (`Attempt 30` / `Attempt 31`, `59m 46s`):** Trains our `2.08M`-parameter attention-dominated architecture (**`hybrid_1c128_4a160_v256`**: `3×3` stem + `1` SE-ResBlock at `C=128` → `4` global Transformer layers at `C=160` + `val_fc=256`) with Blackwell L2-optimal `T3-Safe` (`sp_infer_batch=768`, `485–497k/s` peak), Polar Express Muon (`wd=0.002`), WSD-`sqrt` cooldown + late EMA `0.9985`, and zero-inference-cost multi-ply trajectory auxiliary heads (`--st-val-aux`, `--pv2-aux`) across **533,060 self-play games and 1.561B–1.570B NN evaluations** — **beating previous 1h champion `Attempt 23` by `+122.0 ± 44.1 Elo` (`66.88%`, `23:1` pairs, `LOS 100.0%`, 80g)**, **decisively defeating 32-thread Stockfish 8 (`66–70M` NPS) in ONE HOUR (`57.92%`, `+55.5 ± 39.2 Elo`, `LOS 99.77%`, ZERO double-losses in 120 games!)**, **crushing 1-core Stockfish 11 (`67.50%`, `+127.0 Elo`, `22:1` pairs, 80g)**, and scoring **`46.67%` (120g) vs 1-core Stockfish 12 NNUE** & **`41.88%` (80g) vs 1-core Stockfish 13 NNUE** (beating every pre-campaign 2-hour model in half the time!).
-- **2-Hour Rung (`run_2h_13` & `run_2h_12`, `1h 59m 45s`):** Scales the exact same `2.08M` `hybrid_1c128_4a160_v256` recipe with high-volume `v14_2h` across **858,200 self-play games, 104,411 gradient steps, and 3.198B NN evaluations (`445.1k/s` avg, `506.9k/s` peak, `0` spikes)** — **beating previous 2h champion `run_2h_4` by `+117.2..+185 Elo` (`LOS 100.0%`, `26:3` / `28:1` pairs, 0 DD-L, 80g)**, **defeating 32-thread Stockfish 8 (`55.42%` / `+37.8 Elo` `LOS 96.1%` on `run_2h_13`, `58.75%` / `+61.4 Elo` `LOS 99.93%` `0 DD-L` on `run_2h_12` across 120g!)**, **crushing 1-core Stockfish 11 (`72.50%`, `+168.4 Elo`, `27:1` pairs, 10 `2-0` sweeps, 80g)**, **defeating 1-core Stockfish 12 NNUE (`53.75%`, `+26.1 Elo`, `LOS 91.5%`, 0 DD-L, 80g; `run_2h_12`: `53.33%` / 120g)**, **approaching parity with 1-core Stockfish 13 NNUE (`46.25%`, only 1 DD-L in 120g; `run_2h_12`: `48.75%` / `-8.7 Elo` in 120g)**, and scoring **`31.25–35.62%` (80g) vs 1-core Stockfish 14 NNUE** (`51.38%` positive combined 400-game average across `SF8_32t + SF11..SF14`!).
+- **2-Hour Rung (`run_2h_14`, `1h 59m 45s`):** Scales the `2.08M` `hybrid_1c128_4a160_v256` recipe with deep late-search **`v17_2h`** (`N: 16→24→32→48→64→96→128`) across **813,166 self-play games, 96,542 gradient steps, and 3.260B NN evaluations (`453.7k/s` avg, `517.1k/s` peak, `0` spikes)** — **DEFEATING full-strength 1-core Stockfish 13 NNUE over 120 wide-book games (`53.33%`, `38W–30L–52D`, `+23.2 ± 33.8 Elo`, `LOS 91.21%`, `15:9` pairs — `+49.3 Elo` over `run_2h_13`!)**, **defeating 1-core Stockfish 12 NNUE (`51.88%`, `+13.0 Elo`, 80g)**, and **scoring an all-time record `40.00%` (`-70.4 ± 32.8 Elo`, ZERO double-losses in 80g!, `+66.6 Elo` over `run_2h_13`) vs 1-core Stockfish 14 NNUE** (while `run_2h_13` / `run_2h_12` also beat 32-thread Stockfish 8 `55.4%–58.8%` over 120g and crushed 1-core Stockfish 11 `72.50%`!).
 
 *(Note: This RTX 5090 vs. 1-core CPU matchup is not expected to be a representative or equal-hardware comparison, and it is **not calibrated to CCRL standards** — neither the CPU core nor the GPU (nor the time control) is calibrated to CCRL's testing protocol. Historic Stockfish releases are used purely as a local reference ladder.)*
 
@@ -29,14 +29,14 @@ Every official attempt adheres to strict purity rules:
 
 ### Training Summaries (`Attempt 30` / `Attempt 31` vs `Attempt 23`; `run_2h_13` / `run_2h_12` vs `run_2h_4`)
 
-| Metric | 1h Baseline (`Attempt 23`) | **1h Champion (`Attempt 30`)** | 2h Baseline (`run_2h_4`) | **2h Champion (`run_2h_13`)** |
+| Metric | 1h Baseline (`Attempt 23`) | **1h Champion (`Attempt 30`)** | 2h Prev (`run_2h_13`) | **2h Champion (`run_2h_14`)** |
 |---|---|---|---|---|
-| Wall-clock time | `3,585.69 s` (`59m 46s`) | **`3,585.50 s`** (`59m 46s`) | `7,185.86 s` (`1h 59m 46s`) | **`7,185.48 s`** (`1h 59m 45s`) |
-| Architecture | `hybrid_6c128_2a160` (`2.95M`) | **`hybrid_1c128_4a160_v256`** (`2.08M`) | `6c2a_128→160` (`3.98M`) | **`hybrid_1c128_4a160_v256`** (`2.08M`) |
-| Self-play volume | `396,340` g / `1.148B` (`320k/s`) | **`533,060` g / `1.561B` (`436k/485k`)** | `454,054` g / `1.826B` (`254k/s`) | **`858,200` g / `3.198B` (`445k/507k`)** |
-| Optimization | `40,788` st, NS5 `wd=0.004`, 0 spk | **`55,318` st, PE `wd=0.002`, 0 spk** | `48,333` st, NS5 `wd=0.004`, 0 spk | **`104,411` st, PE `wd=0.002`, 0 spk** |
-| Offline Diagnostics (`2,500` SF pos) | `NLL* 1.849 / WDL 0.700 / Q 0.2356` | **`NLL* 1.833 / WDL 0.668 / Q 0.2192 / Jit 0.0981`** | `NLL* 1.792 / WDL 0.678 / Q 0.2235` | **`NLL* 1.766 / WDL 0.638 / Q 0.2138 / Jit 0.0943`** |
-| Single-Thread UCI NPS (`500ms`) | `286.7k` (`258.9k` Kiw) | **`361.4k` (`+26.0%`, `331.2k` Kiw)** | `232.6k` (`196.2k` Kiw) | **`364.3k` (`+56.6%`, `345.6k` Kiw)** |
+| Wall-clock time | `3,585.69 s` (`59m 46s`) | **`3,585.50 s`** (`59m 46s`) | `7,185.48 s` (`1h 59m 45s`) | **`7,185.49 s`** (`1h 59m 45s`) |
+| Architecture / Schedule | `6c128_2a160` (`2.95M`) / `v7` | **`1c128_4a160_v256`** (`2.08M`) / `v7` | `1c128_4a160_v256` / `v14_2h` | **`1c128_4a160_v256`** / **`v17_2h`** (`N→128`) |
+| Self-play volume | `396,340` g / `1.148B` (`320k/s`) | **`533,060` g / `1.561B` (`436k/485k`)** | `858,200` g / `3.198B` (`445k/507k`) | **`813,166` g / `3.260B` (`454k/517k`)** |
+| Optimization | `40,788` st, NS5 `wd=0.004`, 0 spk | **`55,318` st, PE `wd=0.002`, 0 spk** | `104,411` st, PE `wd=0.002`, 0 spk | **`96,542` st, PE `wd=0.002`, 0 spk** |
+| Offline SF13 Diagnostics (`2,500` pos) | — | — | `T1 40.5% / NLL* 1.821 / Q 0.3056` | **`T1 42.6% / NLL* 1.781 / Q 0.3030 / Jit 0.1132`** |
+| Single-Thread UCI NPS (`500ms`) | `286.7k` (`258.9k` Kiw) | **`361.4k` (`+26.0%`, `331.2k` Kiw)** | `364.3k` (`345.6k` Kiw) | **`364.3k` (`+56.6%` vs `2h_4`)** |
 
 *(Note: `Attempt 31` trained with `--lr-adam 0.0040 --cd-start 0.72` hit `1.570B` evals / `496.7k/s` peak / `Top3 73.1%` and tied `Attempt 30` exactly `50.00%` (`22-22-36`, `0` DD-L) over 80g; `run_2h_12` set all-time `Top1 43.1% / NLL* 1.749 / end WDL 0.196 / end Q_MSE 0.0454` and `run_2h_13` beat `run_2h_12` `+48.1 ± 34.8 Elo`, `LOS 99.70%`, `13:3` pairs over 80g!)*
 
@@ -44,21 +44,23 @@ Every official attempt adheres to strict purity rules:
 
 All historic Stockfish opponents were compiled from official `official-stockfish/Stockfish` release tags (`Threads=1, Hash=64` for 1-core anchors; `Threads=32, Hash=512` for 32-thread SF8 at `66–70M` NPS), while `nano-chesszero` runs on RTX 5090 with default UCI parameters (`--pst 1.30 --vst 0.70 --cpuct 1.85 --cpuct-factor 2.0`, single top-level search thread):
 
-#### 2-Hour Rung Champions (`run_2h_13` & `run_2h_12`, `1h 59m 45s` From Scratch)
+#### 2-Hour Rung Champions (`run_2h_14`, `run_2h_13` & `run_2h_12`, `1h 59m 45s` From Scratch)
 
 | Model (2h) | Opponent (Full Strength) | Book / Games | Score (W-L-D) | Win % | Elo ± 95% | LOS | Ptnml (0-2) |
 |---|---|---|---:|---:|---:|---:|---|
-| **`run_2h_13`** | **vs `run_2h_12`** (`4+0.04` H2H) | `0..39` (**80g**) | **`28 - 17 - 35`** | **`56.88%`** | **`+48.1 ± 34.8`** | **`99.70%`** | **`[0, 3, 24, 12, 1]`** (0 DD-L!) |
-| **`run_2h_13`** | **vs `run_2h_4`** (`4+0.04` E2E) | `0..39` (**80g**) | **`38 - 12 - 30`** | **`66.25%`** | **`+117.2 ± 44.0`** | **`100.0%`** | **`[0, 3, 11, 23, 3]`** (`26:3` pairs!) |
-| **`run_2h_13`** | **Stockfish 8 (32 Threads, 66–70M NPS)** | `0..59` (**120g**) | **`48 - 35 - 37`** | **`55.42%`** | **`+37.8 ± 42.5`** | **`96.13%`** | **`[5, 5, 24, 24, 2]`** (`26:10` pairs) |
+| **`run_2h_14`** | **Stockfish 13 NNUE (1 Core)** | `0..59` (**120g**) | **`38 - 30 - 52`** | **`53.33%`** | **`+23.2 ± 33.8`** | **`91.21%`** | **`[1, 8, 36, 12, 3]`** (`15:9` pairs — **BEAT SF13!**) |
+| **`run_2h_14`** | **Stockfish 12 NNUE (1 Core)** | `0..39` (**80g**) | **`25 - 22 - 33`** | **`51.88%`** | **`+13.0 ± 46.0`** | **`71.20%`** | **`[1, 9, 17, 12, 1]`** |
+| **`run_2h_14`** | **Stockfish 14 NNUE (1 Core)** | `0..39` (**80g**) | **`17 - 33 - 30`** | **`40.00%`** | **`-70.4 ± 32.8`** | `0.0%` | **`[0, 18, 20, 2, 0]`** (**0 DD-L in 80g, +66.6 vs `2h_13`!**) |
+| **`run_2h_14`** | **vs `run_2h_13`** (`4+0.04` H2H) | `0..39` (**80g**) | `20 - 20 - 40` | `50.00%` | `0.0 ± 36.2` | `50.00%` | `[1, 6, 25, 8, 0]` (`8:7` pairs) |
+| `run_2h_13` | **vs `run_2h_12`** (`4+0.04` H2H) | `0..39` (**80g**) | **`28 - 17 - 35`** | **`56.88%`** | **`+48.1 ± 34.8`** | **`99.70%`** | **`[0, 3, 24, 12, 1]`** (0 DD-L!) |
+| `run_2h_13` | **vs `run_2h_4`** (`4+0.04` E2E) | `0..39` (**80g**) | **`38 - 12 - 30`** | **`66.25%`** | **`+117.2 ± 44.0`** | **`100.0%`** | **`[0, 3, 11, 23, 3]`** (`26:3` pairs!) |
+| `run_2h_13` | **Stockfish 8 (32 Threads, 66–70M NPS)** | `0..59` (**120g**) | **`48 - 35 - 37`** | **`55.42%`** | **`+37.8 ± 42.5`** | **`96.13%`** | **`[5, 5, 24, 24, 2]`** (`26:10` pairs) |
 | `run_2h_12` | **Stockfish 8 (32 Threads, 66–70M NPS)** | `0..59` (**120g**) | **`52 - 31 - 37`** | **`58.75%`** | **`+61.4 ± 38.9`** | **`99.93%`** | **`[0, 9, 27, 18, 6]`** (0 DD-L!) |
-| **`run_2h_13`** | **Stockfish 11 (1 Core)** | `0..39` (**80g**) | **`45 - 9 - 26`** | **`72.50%`** | **`+168.4 ± 54.7`** | **`100.0%`** | **`[0, 1, 12, 17, 10]`** (`27:1` pairs, 10 DD-W!) |
-| **`run_2h_13`** | **Stockfish 12 NNUE (1 Core)** | `0..39` (**80g**) | **`27 - 21 - 32`** | **`53.75%`** | **`+26.1 ± 37.6`** | **`91.51%`** | **`[0, 6, 23, 10, 1]`** (0 DD-L!) |
-| `run_2h_12` | **Stockfish 12 NNUE (1 Core)** | `0..59` (**120g**) | **`39 - 31 - 50`** | **`53.33%`** | **`+23.2 ± 42.5`** | **`85.98%`** | **`[1, 16, 22, 16, 5]`** (5 DD-W!) |
-| **`run_2h_13`** | **Stockfish 13 NNUE (1 Core)** | `0..59` (**120g**) | **`36 - 45 - 39`** | **`46.25%`** | **`-26.1 ± 33.2`** | `6.04%` | **`[1, 17, 34, 6, 2]`** (only 1 DD-L!) |
-| `run_2h_12` | **Stockfish 13 NNUE (1 Core)** | `0..59` (**120g**) | **`36 - 39 - 45`** | **`48.75%`** | **`-8.7 ± 39.9`** | `33.39%` | **`[2, 16, 29, 9, 4]`** (4 DD-W!) |
-| `run_2h_12` | **Stockfish 14 NNUE (1 Core)** | `0..39` (**80g**) | **`12 - 35 - 33`** | **`35.62%`** | **`-102.8 ± 39.3`** | `0.0%` | **`[1, 23, 15, 0, 1]`** (only 1 DD-L!) |
-| `run_2h_13` | **Stockfish 14 NNUE (1 Core)** | `0..39` (**80g**) | `11 - 41 - 28` | `31.25%` | `-137.0 ± 41.7` | `0.0%` | `[4, 23, 12, 1, 0]` |
+| `run_2h_13` | **Stockfish 11 (1 Core)** | `0..39` (**80g**) | **`45 - 9 - 26`** | **`72.50%`** | **`+168.4 ± 54.7`** | **`100.0%`** | **`[0, 1, 12, 17, 10]`** (`27:1` pairs, 10 DD-W!) |
+| `run_2h_13` | **Stockfish 12 NNUE (1 Core)** | `0..39` (**80g**) | **`27 - 21 - 32`** | **`53.75%`** | **`+26.1 ± 37.6`** | **`91.51%`** | **`[0, 6, 23, 10, 1]`** (0 DD-L!) |
+| `run_2h_13` | **Stockfish 13 NNUE (1 Core)** | `0..59` (**120g**) | `36 - 45 - 39` | `46.25%` | `-26.1 ± 33.2` | `6.04%` | `[1, 17, 34, 6, 2]` |
+| `run_2h_12` | **Stockfish 13 NNUE (1 Core)** | `0..59` (**120g**) | `36 - 39 - 45` | `48.75%` | `-8.7 ± 39.9` | `33.39%` | `[2, 16, 29, 9, 4]` |
+| `run_2h_12` | **Stockfish 14 NNUE (1 Core)** | `0..39` (**80g**) | `12 - 35 - 33` | `35.62%` | `-102.8 ± 39.3` | `0.0%` | `[1, 23, 15, 0, 1]` |
 
 *Exact 1h → 2h scaling (`80g @ 4+0.04`):* `run_2h_12` beat `Attempt 30` **`59.38%` (`+65.9 ± 39.0 Elo`, `LOS 99.97%`, `28-13-39`, `4:1` pairs, 0 DD-L)**, and `run_2h_13` gained a further **`+48.1 ± 34.8 Elo`** (`LOS 99.70%`) over `run_2h_12`. Combined 400-game 5-SF average (`SF8_32t + SF11..SF14`, `book[0..39]`): **`run_2h_13` = `51.38%` (`140W-129L-131D`)**.
 
@@ -93,7 +95,7 @@ Every major design choice was validated through controlled RL ablations, warmed-
 
 4. **Blackwell L2-Optimal `T3-Safe` Self-Play Stack (`507k/s` Peak, `3.198B` Evals in 2h!):**
    - Profiling revealed RTX 5090's 96MB L2 cache peaks sharply at **`--sp-infer-batch 768`** (`529k/s` GPU infer vs `479k/s` at `1024`), while overlapping `sp_graphs[cur].replay()` before `prev.synchronize()`, single-DMA pinned GPU struct unpack (`add_pinned`), `torch.compile(compute_loss)`, 2MB THP (`MADV_HUGEPAGE`) arenas + `inv_1p`/`hist_bloom` in `cpp/mcts_selfplay.cpp`, and `--threads 16` boosted training throughput **`+16.5%` steps/s** (`3.198B` evals in 2h, `1.570B` in 1h).
-   - High-volume 2-hour schedule **`v14_2h`** (`N: 16→24→32→48→64→80→96`, `p_mid=0`) nearly doubled 2-hour game volume (`454k → 858k` games) vs `v12_2h`.
+   - Deep late-search 2-hour schedule **`v17_2h`** (`N: 16→24→32→48→64→96→128`, `p_mid=0`) exploits `T3-Safe`'s `517k/s` peak to train the entire `0.72→1.00` cooldown on `N=96→128` deep tactical Gumbel targets (`43.5 games/s` at `N=128`, `3.260B` total evals), slashing SF13 middlegame `Q_MSE_sf` by `-23.5%` (`0.0810 → 0.0620`) and jumping `+49.3 Elo` vs `SF13_1t` (`53.33%` over 120g!) and `+66.6 Elo` vs `SF14_1t` (`40.00%`, 0 DD-L over 80g!).
 
 5. **Single-Thread `perf`-Optimized UCI Engine (`364k` NPS) + Calibrated Exploitation (`+52 Elo` Free!):**
    - Keeping strictly **1 top-level pipelined search thread** (Ceres-style, zero mutex tree contention), `perf`-guided optimization added 2MB THP arenas, zero-stack `select_edge_nonroot_fast` + `LowNode::q_soft` + `inv_1p` + `vrcpss`/NR `fast_logf`, 16B 64B-aligned `Edge`, lazy top-2 `touched_edges`, 1024-entry `PathBoardCache`, `has_any_legal_move()` (**Perft `642M nps`**), chunked `<=64`-row D2H copy (eliminating a `+71 us/batch` CUDA DMA stall), plus 3 correctness fixes (`rep1`, history/rep-safe `NNCache`, zero root-draw DAG poisoning) — lifting `hybrid_1c128_4a160` UCI NPS **`+20.8%` mean (`374k` NPS) / `+35.3%` deep Kiwipete (`329k` NPS)**.

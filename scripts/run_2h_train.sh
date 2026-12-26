@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# Reproduce our 2-hour from-scratch tabula rasa RL champion (run_2h_13:
-# hybrid_1c128_4a160_v256, 2.08M params, T3-Safe L2-optimal B=768, v14_2h, --st-val-aux --pv2-aux, Polar Express, WSD-sqrt):
-#   - 3.198B evals (445.1k/s avg, 506.9k/s peak), 104,411 steps, 858,200 games, 0 spikes, all-time Jitter=0.0943 & Rank=3.08.
-#   - Confirmed wide-book (80-120g, 0 forfeits): +48.1 Elo (56.88%, LOS 99.70%) vs run_2h_12 & +117.2..+185 Elo vs run_2h_4;
-#     55.42% (+37.8 Elo, LOS 96.13%, 120g; run_2h_12: 58.75% / 0 DD-L in 120g) vs 32-thread Stockfish 8 (66-70M NPS);
-#     72.50% (+168.4 Elo, 27:1 pairs, 10 DD-W, 80g) vs 1-core SF11;
-#     53.75% (+26.1 Elo, LOS 91.51%, 0 DD-L, 80g) vs 1-core SF12 NNUE;
-#     46.25% (120g, only 1 DD-L; run_2h_12: 48.75% / -8.7 Elo in 120g) vs 1-core SF13 NNUE;
-#     31.25% (run_2h_12: 35.62%, 80g) vs 1-core SF14 NNUE.
+# Reproduce our 2-hour from-scratch tabula rasa RL champion (run_2h_14:
+# hybrid_1c128_4a160_v256, 2.08M params, T3-Safe L2-optimal B=768, v17_2h deep N->128, --st-val-aux --pv2-aux, Polar Express, WSD-sqrt):
+#   - 3.260B evals (453.7k/s avg, 517.1k/s peak), 96,542 steps, 813,166 games, 0 spikes, all-time SF13 NLL1.0=1.884 / NLL*=1.781 / Top1=42.6%.
+#   - Confirmed wide-book (80-120g, 0 forfeits): DEFEATED 1-core Stockfish 13 NNUE 53.33% (38-30-52, +23.2 +/- 33.8 Elo, LOS 91.21%, 15:9 pairs, 120g!);
+#     51.88% (+13.0 Elo, 80g) vs 1-core SF12 NNUE; 40.00% (-70.4 Elo, 0 DD-L in 80g!, +66.6 Elo over run_2h_13) vs 1-core SF14 NNUE;
+#     tied run_2h_13 50.00% (20-20-40, 8:7 pairs, 80g @ 4+0.04) while cutting SF13 middlegame Q_MSE_sf -23.5% (0.0810 -> 0.0620).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,7 +33,7 @@ exec "$PYTHON" train.py \
   --pv2-aux \
   --max-autotune \
   --fens curations/positions_v2.fen \
-  --schedule v14_2h \
+  --schedule v17_2h \
   --mode 1 \
   --gumbel-m 12 \
   --gumbel-c-scale 0.5 \
@@ -71,4 +68,4 @@ exec "$PYTHON" train.py \
   --td-lambda 0.97 \
   --surprise-weight 0.0 \
   --save-every 1800 \
-  --seed 2013
+  --seed 2014

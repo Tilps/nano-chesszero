@@ -560,3 +560,34 @@ All 10m arch probes used mandatory 45s Triton cache prewarm (`t_w < 10s`), `seed
   - vs `SF13_1t` (`120g`, `book[0..59]`): **`run_2h_13` `46.25%` (`36-45-39`, `-26.1 ± 33.2`, only 1 DD-L)** | **`run_2h_12` `48.75%` (`36-39-45`, `-8.7 ± 39.9`, 4 DD-W)**
   - vs `SF14_1t` (`80g`): `run_2h_12` **`35.62%` (`12-35-33`, only 1 DD-L)** | `run_2h_13` `31.25%` (`11-41-28`)
   - **5-SF `book[0..39]` 400g Avg:** **`run_2h_13` `51.38%` (`140W-129L-131D`)**, `run_2h_12` `50.50%` (`126W-122L-152D`).
+
+---
+
+## Phase 11 — 9-Hour SF13-Matching Sprint (`exp/sf13-sprint`, `run_2h_14` Defeats 1-Core Stockfish 13 NNUE!)
+
+### 11.1 320-Game `SF13_1t` Blunder Autopsy & Stage 1 Zero-Retrain UCI Screening (`240g @ 4+0.04`, `book[200..229]`, `0` Forfeits)
+- Fixed uninitialized `h_li` buffer in `scripts/analyze_games.py` (`8142b88`) and autopsied `run_2h_13` (120g), `run_2h_12` (120g), and `Attempt 30` (80g) vs `SF13_1t`:
+  - Confirmed endgame is solved (`0/45` 1st-loss blunders for `r2h13`), `62%` of losses (`28/45`) were gradual middlegame outplays, and `56%` of blunders showed raw middlegame value blindness (`mid Q_MSE_sf = 0.0810`, `2.1×` endgame).
+  - Offline head checks on `run_2h_13` (`N=722`): `child_q` `r = +0.892` (`r_delta = +0.429`), `mlh` `r = +0.536` (`MAE = 23.0` plies).
+- Implemented 4 opt-in Stage 1 UCI levers (`88dca53`): `--sp-tol-ms`/`--sp-q-gap`/`--tm-mid-boost`, `--dyn-coll-min/max` + `--max-ooo-mult`, `--mlh-quad`, and `--cq-fpu-alpha/mode`.
+  - Telemetry: `cq_fpu` dropped NPS `-46%` from full-edge slow-path scanning (skipped); `dyn_coll_ooo` (`fill 96.3%`, `+1.0` ply) and `mlh_quad` (`301.4k` NPS, `+0.6` ply) had 0 NPS hit.
+  - **Isolated `60g @ 4+0.04` screening on `run_2h_13`:** `S1_mid_tm` (`--tm-mid-boost 0.18`): **`+11.6 ± 51.0 Elo` (`51.67%`, `15-13-32`, `0` DD-L, `LOS 67.3%`)**; `S1_sp_tm`: `-5.8 Elo`; `S1_dyn_coll`: `-17.4 Elo`; `S1_mlh_quad`: `-17.4 Elo`. Kept all opt-in default-OFF (`3633ab0` defaults unbeaten).
+
+### 11.2 Stage 2 Warmed 10m Probes (8 Runs, `320g`) & Converged 12m Continuation Probes off `run_2h_13/ckpt_60m.pt` (4 Runs, `120g`)
+- Implemented opt-in Stage 2 hooks (`0de025e`): `--muon-moonlight-scale`, isolated `--val-res` (ResFormer `v0→v1..v3` without conv `x0`), asymmetric loss-direction Q/Z blend (`--q-blend-asym-thresh/val`), and deep late-search schedules `v17_1h` / `v17_2h`.
+- **Warmed 10m From-Scratch Probes vs `s2_base` (`run_2h_13` recipe, `40g @ 4+0.04` each, `0` spikes, `0` forfeits):**
+  - `s2_asym_qz` (`--q-blend-asym-thresh 0.25 --q-blend-asym-val 0.10 --deblunder-visit-gate`): `+8.7 ± 66.7 Elo` (`51.25%`, `0` DD-L, flipped `Bias +0.0116 -> -0.0256`, `mid Q_MSE 0.3208 vs 0.3245`).
+  - Rejected at 10m: `s2_lra55` (`-17.4`, despite `NLL* 1.995`, slight `mid Q_MSE` overheat), `s2_valres` (`-17.4`, `-6.6%` steps despite `P<1% 9.8%`), `s2_wdl26` (`-17.4`), `s2_hlgauss` (`w=0.08`: `-34.9`, higher `Jitter 0.1410` despite `NLL* 1.999 / ECE 0.030`), `s2_moon` (`-43.7`), `s2_gumbel_rec` (`-43.7`), `s2_cwd004` (`-52.5`, `LOS 3.0%`).
+- **Converged 12m Continuation Probes off `run_2h_13/ckpt_60m.pt` (`f=0.50→1.00`, `40g @ 4+0.04` each, `0` spikes, `0` forfeits):**
+  - **BREAKTHROUGH — `c2_v17_deep` (`--schedule v17_2h`, `N: 64→96→128` at `475k/s` avg / `511k/s` peak):** Beat `c2_ctrl` (`v14_2h`) **`+34.9 ± 72.4 Elo` (`55.00%`, `14-10-16`, `LOS 83.3%`, `2:1` pairs)** while cutting `NLL1.0` `-0.091` (`1.950 vs 2.041`), `NLL*` `-0.022` (`1.826 vs 1.848`), `P<1%` (`6.8% vs 8.8%`), and `ECE` (`0.012 vs 0.020`)!
+  - Clean rejects at converged 2h strength: `c2_asym_qz` (`-52.5 Elo`, `LOS 3.0%`, pessimistic `Bias -0.0221`), `c2_gumbel_cv65` (`-8.7 Elo`).
+
+### 11.3 NEW ALL-TIME 2-HOUR CHAMPION — `run_2h_14` (`runs/run_2h_14/final.pt`, `v17_2h` Deep `N=16→128`) — BEATS 1-CORE STOCKFISH 13 NNUE!
+- **Totals (`7,185.49s` strict from-scratch, `seed=2014`, `0` spikes):** **ALL-TIME REPO VOLUME RECORD `3,259,829,510` (`3.260B`) evals (`453,668/s` avg, `517,104/s` PEAK!)**, `96,542` steps, `813,166` games (`43.5 games/s` even at `N=128`!).
+- **Offline SF13 Diagnostics (`2,500` held-out SF13 positions — SHATTERED `run_2h_13` & `run_2h_12`):** **`Top1=42.6%`** (vs `r2h13 40.5%`), **`Top3=71.6%`**, **`Top5=83.7%`**, **`Rank=3.22`**, **`NLL1.0=1.884`** (vs `1.983`, `-0.099` nats!), **`NLL*=1.781`** (vs `1.821`, `-0.040` nats!), **`P<1%=6.8% / P<0.5%=4.3%`** (`-22%` fewer blind spots!), **`Q_MSE=0.3030`**, **`ECE=0.030`**, **`Jitter=0.1132`** (all-time best on SF13!).
+- **Wide-Book Evaluation Ladder (`8+0.08`, `-concurrency 1`, `3633ab0` UCI defaults, `360/360` clean games, `0` forfeits):**
+  - vs **`run_2h_13`** (`4+0.04`, `80g`): `20W–20L–40D` (`50.00%`, `0.0 ± 36.2 Elo`, `8:7` pairs)
+  - vs **1-core `Stockfish 13 NNUE` (`120g`, `book[0..59]`):** **`38W–30L–52D` (`53.33%`, `+23.2 ± 33.8 Elo`, `LOS 91.21%`, `15:9` pairs, `Ptnml [1, 8, 36, 12, 3]` — `+49.3 Elo` over `run_2h_13`!!)**
+  - vs **1-core `Stockfish 12 NNUE` (`80g`, `book[0..39]`):** **`25W–22L–33D` (`51.88%`, `+13.0 ± 46.0 Elo`, `LOS 71.20%`, `Ptnml [1, 9, 17, 12, 1]`)**
+  - vs **1-core `Stockfish 14 NNUE` (`80g`, `book[0..39]`):** **`17W–33L–30D` (`40.00%`, `-70.4 ± 32.8 Elo`, `Ptnml [0, 18, 20, 2, 0]` — ZERO DD-L in 80g, `+66.6 Elo` over `run_2h_13`!!)**
+- **120-Game `SF13_1t` Blunder Autopsy (`scripts/analyze_games.py`):** Confirmed `v17_2h` directly cured our #1 middlegame value bottleneck — **`mid Q_MSE_sf` dropped `-23.5%` (`0.0810 → 0.0620`)**, `mid Q_MSE_z` dropped `-17.0%` (`0.3020 → 0.2506`), `open SF_T1` jumped `+3.0%` (`42.2% → 45.2%`), middlegame blunder rate dropped `-22%` (`0.74% → 0.58%`), 1st-loss middlegame blunders were cut in half (`12 → 6`), and total losses dropped `-33%` (`45 → 30`)!
