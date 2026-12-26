@@ -512,3 +512,51 @@
 
 
 
+
+---
+
+## Phase 10 — 90-Hour Autonomous Elo Campaign (`Attempts 24–31`, `run_2h_7..13`, 60+ Probes, 1,960+ Wide-Book Games)
+
+Campaign ran autonomously for ~90 hours (`2026-12-22 23:22` → `2026-12-26 17:00 +11:00`) on branch `exp/90h-campaign` starting from `fcf3047` (`Attempt 23` 1h champ, `run_2h_4/5/6` 2h champs).
+
+### 10.1 Single-Thread C++ & CUDA Bridge Speedups (`e37a1d5`, `1eafaae`, `84a7d6b`)
+- **UCI Wave 1 (`e37a1d5`):** Fixed 3 UCI correctness bugs (`rep1` packing, history/rep-safe `NNCache`, zero root-draw DAG poisoning), shrank `Edge` `20B→16B`, added lazy top-2 `touched_edges` `select_edge` (`-54.4%` cycles/node), lazy hash-only descent, `has_mate_in_1_fast`, `PodVec`. Cut C++ gather `-35.1%`, Kiwipete `173.8k → 241.4k` (`+38.9%`).
+- **UCI Wave 2 (`1eafaae`, strictly 1 top-level pipelined search thread):** `perf`-guided 2MB THP (`MADV_HUGEPAGE`) on `nodes/edges/dag_tt/cache`, zero-stack `select_edge_nonroot_fast` + `LowNode::q_soft` + `inv_1p[1024]` + `vrcpss`/NR `fast_logf` + 64B edge alignment, 1024-entry `PathBoardCache`, `has_any_legal_move()` + bulk pawn/slider gen (**Perft `552M → 642M nps`, `+16.3%`**), `-flto=auto`, gated OMP packing on `in_c=53` (eliminating 3 spinning cores on `in_c=34`), and **chunked `<=64`-row D2H copy (`-71 us/batch` CUDA DMA stall eliminated!)**.
+  - On `hybrid_1c128_4a160`: `mb=128` 500ms NPS jumped **`310.0k → 374.3k` (`+20.8%`)**, deep 2.2s Kiwipete jumped **`242.7k → 328.5k` (`+35.3%`)**; final `bench_uci_nps.py` (`3633ab0`): `Attempt 30` **`361.4k` (`+26.0%` vs `A23`)**, `run_2h_12` **`364.3k` (`+56.6%` vs `run_2h_4`)**.
+- **Self-Play `T2` → `T3-Safe` (`563d83d`, `84a7d6b`):** Discovered RTX 5090's 96MB L2 cache peaks sharply at **`--sp-infer-batch 768`** (`529k/s` GPU infer vs `479k/s` at `1024`, `442k/s` at `2048`). Combined with replay-before-sync CUDA graph overlap, single-DMA `add_pinned` GPU struct unpack (`pop% 3.6%→0.8%`), `torch.compile(compute_loss)` (`-9.5%` train step), 2MB THP arenas + `inv_1p` + 256-bit `hist_bloom` in `cpp/mcts_selfplay.cpp`, and `--threads 16`, steady-state throughput jumped **`+12.4%` evals/s (`+16.5%` steps/s)** — hitting **`507k–518k/s` peak** and **`3.198B–3.247B` evals** in 2 hours (`1.561B–1.570B` in 1 hour)!
+
+### 10.2 Architecture Frontier Discovery: From Conv-Heavy (`6c2a`) to Attention-Dominated (`1c4a_v256`)
+All 10m arch probes used mandatory 45s Triton cache prewarm (`t_w < 10s`), `seed=5002`, `0` spikes, `0` forfeits:
+- `hybrid_6c128_2a160` (`2.95M`): baseline (`254k` pre-`1eafaae` NPS).
+- `hybrid_5c128_2a160` (`2.63M`): `+34.9 Elo` over `6c2a` (`276k` NPS).
+- `hybrid_4c128_2a160` (`2.32M`): **`+107.5 Elo`** (`LOS 99.4%`) over `6c2a`, `+52.5 Elo` over `5c2a` (`303k` NPS). Promoted to `Attempt 24` (`1h`, `+17.4 Elo` vs `A23`, revealed mild middlegame capacity ceiling at 1h).
+- `hybrid_3c128_3a160` (`2.29M`): **`+34.9 Elo`** over `4c2a` (`NLL* 2.052`, `296k` NPS).
+- **`hybrid_1c128_4a160` (`1.94M`, `3×3` stem + `1` SE-ResBlock + `4` global Transformer layers):** Went **10-0 undefeated** across `3c3a` (`+17.4`), `2c3a192` (`+26.1` playoff), `0c192_4a192`, `0c192_5a192`, `1c128_4a192`, `0c160_6a160`, `1c_5a160`, `smol8`, `ffn416`, `attn_val` (`~+160–185 Elo` over `6c2a` at 10m!). Promoted to `Attempt 25` (`+79.5 Elo` vs `A24`, `+43.7` vs `A23`, first 1h win vs `SF8_32t` `51.25%`) and `run_2h_7` (**`+147.2 Elo` vs `run_2h_4`**, `61.25%` vs `SF8_32t`, first 2h win vs `SF12_1t` `55.0%`!).
+- **`hybrid_1c128_4a160_v256` (`2.08M`, `val_fc=256`, `0%` UCI NPS cost):** First architecture to beat `10-0` `hybrid_1c128_4a160` (**`+43.7 Elo`, `LOS 87.0%`** at 10m at identical `361.4k` NPS) — extra value-trunk width cleanly accommodates both `wdl` and `st_val`.
+
+### 10.3 Zero-Inference-Cost Aux Heads, Optimizer, & UCI Calibration Breakthroughs
+- **`--st-val-aux` (+10-ply short-term tactical WDL, 0% infer/ONNX cost):** **`+98.1 ± 49.0 Elo` (`LOS 100.0%`, `[0,1,7,12,0]`)** at 10m; promoted to `Attempt 26` (`+26.1` H2H vs `A25`, `47.5%` vs `SF12_1t`, `Jitter 0.0965`).
+- **`--pv2-aux` (+2-ply own continuation move, 0% infer/ONNX cost):** **`+98.1 ± 67.3 Elo` (`LOS 99.89%`, `[0,1,10,6,3]`, 3 DD-W / 0 DD-L)** at 10m on top of `T3-Safe + --st-val-aux`; powered `run_2h_9` (`+70.4 Elo` over `run_2h_7`, `80.0%` vs `SF11_1t`, `61.25%` vs `SF12_1t`, `Q_MSE 0.2063`).
+- **`--polar-express` + `--lr-sched sqrt --cd-start 0.72` + `--wd-muon 0.002` + `--lr-adam 0.0040` + `--val-wd 0.01` + `--ema-decay-cd 0.9985`:** Polar Express (`+17.4` 10m, `WDL 0.842`), WSD-`sqrt` (`+26.1` 10m, `+52.5` vs cosine at 1h), `--wd-muon 0.002` (`+26.1` 10m, **`+26.1 ± 39.5` on `run_2h_12` vs `run_2h_9` 80g**), and `--lr-adam 0.0040 --cd-start 0.72` (all-time 10m diag `NLL* 2.000 / WDL 0.796 / Q_MSE 0.2542 / Jit 0.1149`, **`+48.1 ± 34.8 Elo`, `LOS 99.70%` on `run_2h_13` vs `run_2h_12` 80g**!).
+- **Confirmed UCI Calibration (`d994679` + `3633ab0`, `~+52 Elo` FREE, `0%` NPS cost):**
+  - `H_stack = --pst 1.30 --vst 0.78 --cpuct 1.85 --cpuct-root 1.85 --cpuct-factor 2.0`: **`+30.5 ± 31.9 Elo` (`LOS 97.04%`, 0 DD-L)** on 80 held-out games (`run_2h_7`).
+  - Isolated `--vst 0.70` (keeping `cf=2.0`): **`+52.5 ± 50.0`** on `run_2h_7` (60g) AND **`+21.7 ± 32.5 Elo` (`LOS 90.64%`, 0 DD-L)** on 80 held-out games (`run_2h_9`).
+
+### 10.4 Final Gold-Standard Wide-Book Confirmations (`book[0..39]` 80g & `book[0..59]` 120g, `0` Forfeits across 1,960+ Games)
+- **1-Hour Champion `Attempt 30` (`runs/attempt_30/final.pt`, `1.561B` evals, `55,318` steps, `361.4k` NPS; tied `50.00%` over 80g with `Attempt 31` `1.570B` evals / `Top3 73.1%`):**
+  - vs `Attempt 23` (eq UCI, 80g): **`64.38%` (`35-12-33`, `+102.8 ± 45.6`, `LOS 100.0%`, 0 DD-L)**
+  - vs `Attempt 23` (old UCI params, 80g): **`66.88%` (`37-10-33`, `+122.0 ± 44.1`, `LOS 100.0%`, `23:1` pairs, 0 DD-L)**
+  - vs `SF8_32t` (`120g`, `book[0..59]`): **`57.92%` (`48-29-43`, `+55.5 ± 39.2`, `LOS 99.77%`, 0 DD-L in 120g!)**
+  - vs `SF11_1t` (`80g`): **`67.50%` (`41-13-26`, `+127.0 ± 48.3`, `22:1` pairs, 0 DD-L, 7 DD-W)**
+  - vs `SF12_1t` (`120g`, `book[0..59]`): **`46.67%` (`32-40-48`, `-23.2 ± 32.8`)**
+  - vs `SF13_1t` (`80g`): **`41.88%` (`17-30-33`, `-57.0 ± 47.2`, only 1 DD-L)**
+- **2-Hour Champions `run_2h_13` (`3.198B` evals, `104,411` steps, `Jitter 0.0943`) & `run_2h_12` (`3.123B` evals, `Top1 43.1% / NLL* 1.749 / end WDL 0.196 / Q_MSE 0.0454`):**
+  - `run_2h_13` vs `run_2h_12` (`80g`): **`56.88%` (`28-17-35`, `+48.1 ± 34.8`, `LOS 99.70%`, `13:3` pairs, 0 DD-L)**
+  - `run_2h_13` vs `run_2h_4` (E2E, `80g`): **`66.25%` (`38-12-30`, `+117.2 ± 44.0`, `LOS 100.0%`, `26:3` pairs, 0 DD-L)** (`run_2h_12` vs `run_2h_4`: `68.75%`, `+137.0 ± 39.2`, `28:1` pairs, 0 DD-L)
+  - `run_2h_12` vs `Attempt 30` (exact 1h→2h scale, `80g`): **`59.38%` (`28-13-39`, `+65.9 ± 39.0`, `LOS 99.97%`, 0 DD-L)**
+  - vs `SF8_32t` (`120g`, `book[0..59]`): **`run_2h_13` `55.42%` (`48-35-37`, `+37.8 ± 42.5`, `LOS 96.13%`)** | **`run_2h_12` `58.75%` (`52-31-37`, `+61.4 ± 38.9`, `LOS 99.93%`, 0 DD-L)**
+  - vs `SF11_1t` (`80g`): **`run_2h_13` `72.50%` (`45-9-26`, `+168.4 ± 54.7`, `27:1` pairs, 10 DD-W)** | `run_2h_12` `69.38%` (`42-11-27`)
+  - vs `SF12_1t` (`80g/120g`): **`run_2h_13` `53.75%` (`27-21-32`, `+26.1 ± 37.6`, `LOS 91.51%`, 0 DD-L, 80g)** | **`run_2h_12` `53.33%` (`39-31-50`, `+23.2 ± 42.5`, 120g)**
+  - vs `SF13_1t` (`120g`, `book[0..59]`): **`run_2h_13` `46.25%` (`36-45-39`, `-26.1 ± 33.2`, only 1 DD-L)** | **`run_2h_12` `48.75%` (`36-39-45`, `-8.7 ± 39.9`, 4 DD-W)**
+  - vs `SF14_1t` (`80g`): `run_2h_12` **`35.62%` (`12-35-33`, only 1 DD-L)** | `run_2h_13` `31.25%` (`11-41-28`)
+  - **5-SF `book[0..39]` 400g Avg:** **`run_2h_13` `51.38%` (`140W-129L-131D`)**, `run_2h_12` `50.50%` (`126W-122L-152D`).
