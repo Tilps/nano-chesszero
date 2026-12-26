@@ -72,6 +72,15 @@ class UciConfig(ctypes.Structure):
         ("fresh_ro_max_leader_share", ctypes.c_float),
         ("fresh_ro_min_q_margin", ctypes.c_float),
         ("fresh_ro_min_nodes", ctypes.c_int),
+        ("dyn_coll_min", ctypes.c_int),
+        ("dyn_coll_max", ctypes.c_int),
+        ("max_ooo_mult", ctypes.c_int),
+        ("mlh_quad", ctypes.c_float),
+        ("mlh_thresh", ctypes.c_float),
+        ("mlh_max_eff", ctypes.c_float),
+        ("mlh_slope", ctypes.c_float),
+        ("cq_fpu_alpha", ctypes.c_float),
+        ("cq_fpu_mode", ctypes.c_int),
     ]
 
 
@@ -107,6 +116,8 @@ def load_uci_lib(lib_path: str | None = None) -> ctypes.CDLL:
     lib.uci_gather_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     lib.uci_gather_batch.restype = ctypes.c_int
     lib.uci_scatter_batch.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    if hasattr(lib, "uci_scatter_batch_cq"):
+        lib.uci_scatter_batch_cq.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     lib.uci_get_summary.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
     if hasattr(lib, "uci_get_root_meta"):
         lib.uci_get_root_meta.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_float)]
@@ -157,7 +168,7 @@ def fuse_conv_bn_inplace(mod: nn.Module) -> None:
 class FusedUciInfer(nn.Module):
     def __init__(self, unpacker: BitboardUnpacker, core: nn.Module, is_nhwc: bool,
                  inv_pst: float, inv_vst: float = 1.0, infer_dtype=torch.float16,
-                 need_err: bool = False, cq_pol_beta: float = 0.0):
+                 need_err: bool = False, cq_pol_beta: float = 0.0, need_cq_fpu: bool = False):
         super().__init__()
         self.unp = unpacker
         self.core = core
@@ -167,7 +178,9 @@ class FusedUciInfer(nn.Module):
         self.infer_dtype = infer_dtype
         self.need_err = need_err and hasattr(core, "forward_infer_full")
         self.cq_pol_beta = float(cq_pol_beta)
-        self.use_cq_pol = (self.cq_pol_beta != 0.0) and hasattr(core, "cq_q") and hasattr(core, "forward_infer_cq")
+        has_cq = hasattr(core, "cq_q") and hasattr(core, "forward_infer_cq")
+        self.need_cq_fpu = bool(need_cq_fpu) and has_cq
+        self.use_cq = ((self.cq_pol_beta != 0.0) or self.need_cq_fpu) and has_cq
         self.register_buffer("arange_leg", torch.arange(UCI_MAX_LEGAL, dtype=torch.int64).unsqueeze(0))
 
     def forward(self, b_u8, leg_u16, leg_cnt_u16):
@@ -175,7 +188,7 @@ class FusedUciInfer(nn.Module):
         if self.nhwc:
             x = x.to(memory_format=torch.channels_last)
         cq = None
-        if self.use_cq_pol:
+        if self.use_cq:
             if self.need_err and hasattr(self.core, "forward_infer_full_cq"):
                 pol, wdl_l, mlh, err, cq = self.core.forward_infer_full_cq(x)
                 err_sig = err.float().clamp_min(1e-4).sqrt().squeeze(-1)
@@ -189,11 +202,17 @@ class FusedUciInfer(nn.Module):
         li = leg_u16.to(torch.int64)
         lc = leg_cnt_u16.to(torch.int64).unsqueeze(1)
         leg_logits = pol.float().gather(1, li) * self.inv_pst
-        if cq is not None:
-            leg_logits = leg_logits + self.cq_pol_beta * cq.float().gather(1, li)
+        cq_leg = cq.float().gather(1, li) if cq is not None else None
+        if cq_leg is not None and self.cq_pol_beta != 0.0:
+            leg_logits = leg_logits + self.cq_pol_beta * cq_leg
         leg_logits = leg_logits.masked_fill(self.arange_leg >= lc, -1e9)
         leg_probs = F.softmax(leg_logits, dim=-1)
         wdl_probs = F.softmax(wdl_l.float() * self.inv_vst, dim=-1)
+        if self.need_cq_fpu:
+            cq_i8 = (cq_leg.clamp(-1.0, 1.0) * 127.0).round().to(torch.int8)
+            if self.need_err:
+                return leg_probs, wdl_probs, mlh.float().squeeze(-1), err_sig, cq_i8
+            return leg_probs, wdl_probs, mlh.float().squeeze(-1), cq_i8
         if self.need_err:
             return leg_probs, wdl_probs, mlh.float().squeeze(-1), err_sig
         return leg_probs, wdl_probs, mlh.float().squeeze(-1)
@@ -221,7 +240,11 @@ class NativeUciRunner:
                  prior_damp_floor: float = 0.05,
                  fresh_ro_min_share: float = 0.0, fresh_ro_max_leader_share: float = 0.10,
                  fresh_ro_min_q_margin: float = 0.015, fresh_ro_min_nodes: int = 64,
-                 cq_pol_beta: float = 0.0):
+                 cq_pol_beta: float = 0.0,
+                 sp_tol_ms: float = 45.0, sp_q_gap: float = 0.03, tm_mid_boost: float = 0.0,
+                 dyn_coll_min: int = 0, dyn_coll_max: int = 384, max_ooo_mult: int = 0,
+                 mlh_quad: float = 0.0, mlh_thresh: float = 0.50, mlh_max_eff: float = 0.025,
+                 mlh_slope: float = 0.15, cq_fpu_alpha: float = 0.0, cq_fpu_mode: int = 0):
         self.ckpt_path = ckpt_path
         self.use_ema = use_ema
         self.mb = minibatch
@@ -274,6 +297,19 @@ class NativeUciRunner:
         self.fresh_ro_min_q_margin = fresh_ro_min_q_margin
         self.fresh_ro_min_nodes = max(1, int(fresh_ro_min_nodes))
         self.cq_pol_beta = float(cq_pol_beta)
+        self.sp_tol_ms = float(sp_tol_ms)
+        self.sp_q_gap = float(sp_q_gap)
+        self.tm_mid_boost = float(tm_mid_boost)
+        self.dyn_coll_min = int(dyn_coll_min)
+        self.dyn_coll_max = int(dyn_coll_max)
+        self.max_ooo_mult = int(max_ooo_mult)
+        self.mlh_quad = float(mlh_quad)
+        self.mlh_thresh = float(mlh_thresh)
+        self.mlh_max_eff = float(mlh_max_eff)
+        self.mlh_slope = float(mlh_slope)
+        self.cq_fpu_alpha = float(cq_fpu_alpha)
+        self.cq_fpu_mode = int(cq_fpu_mode)
+        self.need_cq_fpu = False
         self.reuse_ema = 0.30
         self.nps_ema = 160000.0
         self.need_err = False
@@ -346,10 +382,12 @@ class NativeUciRunner:
             convert_to_fp8_infer(core, out_dtype=infer_dtype)
 
         self.need_err = (self.use_unc_weight or self.cert_beta > 0.0) and has_err and hasattr(core, "forward_infer_full")
+        self.need_cq_fpu = (self.cq_fpu_alpha > 0.0) and hasattr(core, "cq_q") and hasattr(core, "forward_infer_cq")
         unpacker = BitboardUnpacker(in_c=in_c).cuda()
         fused = FusedUciInfer(
             unpacker, core, is_nhwc, 1.0 / self.pst, 1.0 / self.vst,
             infer_dtype=infer_dtype, need_err=self.need_err, cq_pol_beta=self.cq_pol_beta,
+            need_cq_fpu=self.need_cq_fpu,
         ).cuda().eval()
         self.infer = torch.compile(fused, mode="max-autotune-no-cudagraphs") if self.compile_graph else fused
         mb = self.mb
@@ -364,6 +402,7 @@ class NativeUciRunner:
         self.h_wdl = [torch.empty((mb, 3), dtype=torch.float32, pin_memory=True) for _ in range(2)]
         self.h_mlh = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)]
         self.h_err = [torch.empty((mb,), dtype=torch.float32, pin_memory=True) for _ in range(2)] if self.need_err else None
+        self.h_cq = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.int8, pin_memory=True) for _ in range(2)] if self.need_cq_fpu else None
 
         self.h_b_ptr = [t.data_ptr() for t in self.h_b]
         self.h_li_ptr = [t.data_ptr() for t in self.h_li]
@@ -372,6 +411,7 @@ class NativeUciRunner:
         self.h_wdl_ptr = [t.data_ptr() for t in self.h_wdl]
         self.h_mlh_ptr = [t.data_ptr() for t in self.h_mlh]
         self.h_err_ptr = [t.data_ptr() for t in self.h_err] if self.h_err is not None else [0, 0]
+        self.h_cq_ptr = [t.data_ptr() for t in self.h_cq] if self.h_cq is not None else [0, 0]
 
         self.d_b = [torch.empty((mb, PACKED_BYTES), dtype=torch.uint8, device="cuda") for _ in range(2)]
         self.d_li = [torch.empty((mb, UCI_MAX_LEGAL), dtype=torch.uint16, device="cuda") for _ in range(2)]
@@ -398,7 +438,19 @@ class NativeUciRunner:
                         self.d_b[s].copy_(self.h_b[s], non_blocking=True)
                         self.d_li[s].copy_(self.h_li[s], non_blocking=True)
                         self.d_lc[s].copy_(self.h_lc[s], non_blocking=True)
-                        if self.need_err:
+                        if self.need_cq_fpu:
+                            if self.need_err:
+                                lp, wdl, mlh, err_sig, cq_i8 = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
+                                self.h_err[s].copy_(err_sig, non_blocking=True)
+                            else:
+                                lp, wdl, mlh, cq_i8 = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
+                            for off in range(0, mb, lp_chunk):
+                                end = min(mb, off + lp_chunk)
+                                self.h_lp[s][off:end].copy_(lp[off:end], non_blocking=True)
+                            self.h_wdl[s].copy_(wdl, non_blocking=True)
+                            self.h_mlh[s].copy_(mlh, non_blocking=True)
+                            self.h_cq[s].copy_(cq_i8, non_blocking=True)
+                        elif self.need_err:
                             lp, wdl, mlh, err_sig = self.infer(self.d_b[s], self.d_li[s], self.d_lc[s])
                             for off in range(0, mb, lp_chunk):
                                 end = min(mb, off + lp_chunk)
@@ -444,6 +496,15 @@ class NativeUciRunner:
             fresh_ro_max_leader_share=self.fresh_ro_max_leader_share,
             fresh_ro_min_q_margin=self.fresh_ro_min_q_margin,
             fresh_ro_min_nodes=self.fresh_ro_min_nodes,
+            dyn_coll_min=self.dyn_coll_min,
+            dyn_coll_max=self.dyn_coll_max,
+            max_ooo_mult=self.max_ooo_mult,
+            mlh_quad=self.mlh_quad,
+            mlh_thresh=self.mlh_thresh,
+            mlh_max_eff=self.mlh_max_eff,
+            mlh_slope=self.mlh_slope,
+            cq_fpu_alpha=self.cq_fpu_alpha if self.need_cq_fpu else 0.0,
+            cq_fpu_mode=self.cq_fpu_mode,
         )
         self.eng = self.lib.uci_create(ctypes.byref(cfg))
         self.stm_white = True
@@ -465,7 +526,17 @@ class NativeUciRunner:
             self.d_b[slot].copy_(self.h_b[slot], non_blocking=True)
             self.d_li[slot].copy_(self.h_li[slot], non_blocking=True)
             self.d_lc[slot].copy_(self.h_lc[slot], non_blocking=True)
-            if self.need_err:
+            if self.need_cq_fpu:
+                if self.need_err:
+                    lp, wdl, mlh, err_sig, cq_i8 = self.infer(self.d_b[slot], self.d_li[slot], self.d_lc[slot])
+                    self.h_err[slot][:B].copy_(err_sig[:B], non_blocking=True)
+                else:
+                    lp, wdl, mlh, cq_i8 = self.infer(self.d_b[slot], self.d_li[slot], self.d_lc[slot])
+                self.h_lp[slot][:B].copy_(lp[:B], non_blocking=True)
+                self.h_wdl[slot][:B].copy_(wdl[:B], non_blocking=True)
+                self.h_mlh[slot][:B].copy_(mlh[:B], non_blocking=True)
+                self.h_cq[slot][:B].copy_(cq_i8[:B], non_blocking=True)
+            elif self.need_err:
                 lp, wdl, mlh, err_sig = self.infer(self.d_b[slot], self.d_li[slot], self.d_lc[slot])
                 self.h_lp[slot][:B].copy_(lp[:B], non_blocking=True)
                 self.h_wdl[slot][:B].copy_(wdl[:B], non_blocking=True)
@@ -486,21 +557,35 @@ class NativeUciRunner:
             tw0 = time.perf_counter()
             self.events[slot].synchronize()
             tw1 = time.perf_counter()
-            self.lib.uci_scatter_batch(
-                self.eng, slot, B,
-                self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
-                self.h_mlh_ptr[slot], self.h_err_ptr[slot],
-            )
+            if self.need_cq_fpu and hasattr(self.lib, "uci_scatter_batch_cq"):
+                self.lib.uci_scatter_batch_cq(
+                    self.eng, slot, B,
+                    self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
+                    self.h_mlh_ptr[slot], self.h_err_ptr[slot], self.h_cq_ptr[slot],
+                )
+            else:
+                self.lib.uci_scatter_batch(
+                    self.eng, slot, B,
+                    self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
+                    self.h_mlh_ptr[slot], self.h_err_ptr[slot],
+                )
             tw2 = time.perf_counter()
             self._t_gpuw += (tw1 - tw0)
             self._t_scat += (tw2 - tw1)
             return
         self.events[slot].synchronize()
-        self.lib.uci_scatter_batch(
-            self.eng, slot, B,
-            self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
-            self.h_mlh_ptr[slot], self.h_err_ptr[slot],
-        )
+        if self.need_cq_fpu and hasattr(self.lib, "uci_scatter_batch_cq"):
+            self.lib.uci_scatter_batch_cq(
+                self.eng, slot, B,
+                self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
+                self.h_mlh_ptr[slot], self.h_err_ptr[slot], self.h_cq_ptr[slot],
+            )
+        else:
+            self.lib.uci_scatter_batch(
+                self.eng, slot, B,
+                self.h_lp_ptr[slot], self.h_wdl_ptr[slot],
+                self.h_mlh_ptr[slot], self.h_err_ptr[slot],
+            )
 
     def _summary(self):
         self.lib.uci_get_summary(self.eng, self.summary_u32, self.summary_f32, self.summary_i32)
@@ -601,6 +686,11 @@ class NativeUciRunner:
                 if self.tm_open_curve and self.move_num < 10:
                     open_mult = 0.50 + 0.05 * self.move_num
                     base_ms = base_ms * open_mult
+                elif self.tm_mid_boost > 0.0 and usable > 800.0:
+                    if 14 <= self.move_num <= 34:
+                        base_ms = base_ms * (1.0 + self.tm_mid_boost)
+                    elif self.move_num >= 38:
+                        base_ms = base_ms * max(0.75, 1.0 - 0.60 * self.tm_mid_boost)
                 base_ms = min(base_ms, usable * 0.42)
                 hard_ms = min(usable * 0.50, base_ms * 2.40)
             adaptive = True
@@ -617,8 +707,8 @@ class NativeUciRunner:
         target_ms = base_ms
         last_best = init_best if init_v >= 64 else -1
         flips = 0
-        # Minimum verification window (32% of base_ms, >=45ms) prevents premature reused-tree blunders!
-        sp_tol_ms = min(hard_ms, max(45.0, self.sp_min_frac * base_ms)) if self.tm_smooth else max(45.0, self.sp_min_frac * base_ms)
+        # Minimum verification window prevents premature reused-tree blunders!
+        sp_tol_ms = min(hard_ms, max(self.sp_tol_ms, self.sp_min_frac * base_ms)) if self.tm_smooth else max(self.sp_tol_ms, self.sp_min_frac * base_ms)
         kld_prev_p: list[float] | None = None
         kld_prev_v = 0
         kld_prev_q1 = init_q1
@@ -793,7 +883,7 @@ class NativeUciRunner:
                         sp_budget_ms = max(target_ms, 0.90 * base_ms)
                         rem_ms = max(0.0, sp_budget_ms - el_ms)
                         rem_nodes_est = nps_est * (rem_ms / 1000.0)
-                        q_safe = (flips == 0) and (q_surprise < 0.025) and (q_gap > 0.03)
+                        q_safe = (flips == 0) and (q_surprise < 0.025) and (q_gap > self.sp_q_gap)
                         if new_v >= self.sp_min_nodes and q_safe and n1 - n2 > rem_nodes_est / self.spf and n1 >= 64:
                             if self.telemetry:
                                 smart_pruned = 1
@@ -976,6 +1066,18 @@ def main():
     ap.add_argument("--fresh-ro-min-q-margin", type=float, default=0.015, help="fresh_visit_readout min Q advantage over stale leader")
     ap.add_argument("--fresh-ro-min-nodes", type=int, default=64, help="fresh_visit_readout min fresh visits on move and challenger")
     ap.add_argument("--cq-pol-beta", type=float, default=0.0, help="Opt-in child_q logit bonus added onto legal policy logits before softmax (0=OFF)")
+    ap.add_argument("--sp-tol-ms", type=float, default=45.0, help="Minimum ms floor before SmartPruning/early stop (default 45.0)")
+    ap.add_argument("--sp-q-gap", type=float, default=0.03, help="Minimum Q gap required for SmartPruning (default 0.03)")
+    ap.add_argument("--tm-mid-boost", type=float, default=0.0, help="Opt-in middlegame clock boost (moves 15-35 +, moves 39+ -; 0=OFF)")
+    ap.add_argument("--dyn-coll-min", type=int, default=0, help="Opt-in Lc0 MaxCollisionVisitsScaling min collisions at small trees (0=OFF)")
+    ap.add_argument("--dyn-coll-max", type=int, default=384, help="MaxCollisionVisitsScaling max collisions at deep trees (default 384)")
+    ap.add_argument("--max-ooo-mult", type=int, default=0, help="Opt-in cap on resolved_cnt <= max_ooo_mult * target_b per gather (0=OFF)")
+    ap.add_argument("--mlh-quad", type=float, default=0.0, help="Opt-in Lc0 MovesLeftQuadraticFactor (0=OFF; e.g. 1.0)")
+    ap.add_argument("--mlh-thresh", type=float, default=0.50, help="MovesLeftQuadraticFactor |Q| threshold (default 0.50)")
+    ap.add_argument("--mlh-max-eff", type=float, default=0.025, help="MovesLeftQuadraticFactor max Q adjustment (default 0.025)")
+    ap.add_argument("--mlh-slope", type=float, default=0.15, help="MovesLeftQuadraticFactor slope on normalized mlh diff (default 0.15)")
+    ap.add_argument("--cq-fpu-alpha", type=float, default=0.0, help="Opt-in child_q FPU tilt/penalty weight (0=OFF; e.g. 0.20)")
+    ap.add_argument("--cq-fpu-mode", type=int, default=0, help="child_q FPU mode: 0=blend, 1=penalty-only below (parent_q-0.08)")
     args = ap.parse_args()
     fresh_ro_min_share = args.fresh_ro_min_share if args.fresh_ro_min_share > 0.0 else (0.65 if args.fresh_visit_readout else 0.0)
     runner = NativeUciRunner(
@@ -1004,6 +1106,18 @@ def main():
         fresh_ro_min_q_margin=args.fresh_ro_min_q_margin,
         fresh_ro_min_nodes=args.fresh_ro_min_nodes,
         cq_pol_beta=args.cq_pol_beta,
+        sp_tol_ms=args.sp_tol_ms,
+        sp_q_gap=args.sp_q_gap,
+        tm_mid_boost=args.tm_mid_boost,
+        dyn_coll_min=args.dyn_coll_min,
+        dyn_coll_max=args.dyn_coll_max,
+        max_ooo_mult=args.max_ooo_mult,
+        mlh_quad=args.mlh_quad,
+        mlh_thresh=args.mlh_thresh,
+        mlh_max_eff=args.mlh_max_eff,
+        mlh_slope=args.mlh_slope,
+        cq_fpu_alpha=args.cq_fpu_alpha,
+        cq_fpu_mode=args.cq_fpu_mode,
     )
     runner.run_uci()
 
