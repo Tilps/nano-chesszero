@@ -307,9 +307,9 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
         cert_beta=0.0,
     )
     eng = lib.uci_create(ctypes.byref(cfg))
-    h_b = torch.empty((1, PACKED_BYTES), dtype=torch.uint8)
-    h_li = torch.empty((1, UCI_MAX_LEGAL), dtype=torch.uint16)
-    h_lc = torch.empty((1,), dtype=torch.uint16)
+    h_b = torch.zeros((1, PACKED_BYTES), dtype=torch.uint8)
+    h_li = torch.zeros((1, UCI_MAX_LEGAL), dtype=torch.uint16)
+    h_lc = torch.zeros((1,), dtype=torch.uint16)
 
     by_ph = {p: {"b": [], "li": [], "lc": [], "slot": [], "q_sf": [], "res": []} for p in ("open", "mid", "end")}
     for start_fen, uci_mvs, mv, stm_res, ph, q_sf_stm in sf_positions:
@@ -343,7 +343,7 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
         if n == 0:
             continue
         b_t = torch.from_numpy(np.stack(d["b"])).cuda()
-        li_t = torch.from_numpy(np.stack(d["li"])).cuda().long()
+        li_t = torch.from_numpy(np.stack(d["li"])).cuda().long().clamp(0, 1857)
         lc_t = torch.tensor(d["lc"], device="cuda").long()
         sl_t = torch.tensor(d["slot"], device="cuda").long()
         qsf_t = torch.tensor(d["q_sf"], device="cuda", dtype=torch.float32)
@@ -419,8 +419,9 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
                     x = unpacker(h_b.cuda(), dtype=torch.bfloat16)
                     if is_nhwc:
                         x = x.to(memory_format=torch.channels_last)
-                    pol, wdl, _ = core.forward_infer(x)
-                li_t = h_li.cuda().long()
+                    out = core.forward_infer(x)
+                    pol, wdl = out[0], out[1]
+                li_t = h_li.cuda().long().clamp(0, 1857)
                 ar = torch.arange(UCI_MAX_LEGAL, device="cuda").unsqueeze(0)
                 leg_l = pol.float().gather(1, li_t).masked_fill(ar >= nm, -1e9)
                 probs = F.softmax(leg_l, dim=-1)[0]
@@ -437,7 +438,8 @@ def analyze_pgns(pgn_paths: list[str], model_tag: str = "Model_", ckpt_path: str
                         x2 = unpacker(h_b.cuda(), dtype=torch.bfloat16)
                         if is_nhwc:
                             x2 = x2.to(memory_format=torch.channels_last)
-                        _, wdl2, _ = core.forward_infer(x2)
+                        out2 = core.forward_infer(x2)
+                        wdl2 = out2[1]
                         wp2 = F.softmax(wdl2.float(), dim=-1)[0]
                         q_raw_after = -(float(wp2[0].item()) - float(wp2[2].item()))  # back to Model POV
 
