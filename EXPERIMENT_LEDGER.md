@@ -601,3 +601,30 @@ All 10m arch probes used mandatory 45s Triton cache prewarm (`t_w < 10s`), `seed
     - vs **`Attempt 30`** (`4+0.04` H2H, `80g`): **`26W–22L–32D` (`52.50%`, `+17.4 ± 41.7 Elo`, `LOS 79.49%`, `14:10` pairs, `0` DD-L!)**
     - vs **1-core `SF12_1t`** (`8+0.08`, `80g`): **`22W–27L–31D` (`46.88%`, `-21.7 ± 47.4 Elo`, new 1h record vs `A30`'s `46.25%`!)**
     - vs **1-core `SF13_1t`** (`8+0.08`, `80g`): **`17W–29L–34D` (`42.50%`, `-52.5 ± 46.7 Elo`, new 1h record vs `A30`'s `41.88%`!)**
+
+---
+
+## Phase 12 — Introducing the 4-Hour Rung (`exp/4h-rung`, `run_4h_1`: `hybrid_1c128_4a192_v256` + `v18_4h` `N→160`)
+
+### 12.1 `SF14_1t` Autopsy & 4-Hour Architecture Pareto Sweep
+- **80-Game `SF14_1t` Autopsy on `run_2h_14` (`17W–33L–30D = 40.0%`):** Confirmed `25/33` (`75.8%`) of losses were gradual middlegame outplays (blunder rate only `0.35%` open, `0.54%` mid, `0.34%` end; `mid Q_MSE_sf = 0.0750`, `2.1×` endgame `0.0361`), pointing directly to trunk capacity rather than single-move tactical noise.
+- **Offline SF14 comparison (`2,500` pos):** Even on the older 2h recipe (`wd=0.004`, `lr_adam=0.0025`, `v14_2h`), `run_2h_10` (`4a192_v256`) beat `run_2h_14` (`4a160_v256`, new `v17_2h` recipe) on middlegame `Q_MSE` (`0.2011` vs `0.2253`, `-10.7%`) and `Jitter` (`0.1284` vs `0.1401`, `-8.4%`).
+- **Bit-Identical `Net2WiderNet` Real UCI NPS Sweep (widening `run_2h_14` with `<7e-6` invariance; 4-pos `500ms` avg / `1500ms` Kiwipete):**
+  - `hybrid_1c128_4a160_v256` (`2.08M`): `357.7k/s` avg / `307.8k/s` Kiw (`1.000× / 1.000×`)
+  - **`hybrid_1c128_4a192_v256` (`2.57M`, 6-head `C=192`, `ffn=384`):** **`308.4k/s` avg / `274.3k/s` Kiw (`0.862× / 0.891×`)** — optimal RTX 5090 capacity/NPS frontier!
+  - `hybrid_1c128_4a224_v256` (`3.14M`, added to `model.py`): `263.9k/s` avg / `268.3k/s` Kiw (`0.738× / 0.872×`)
+  - `hybrid_1c128_4a256_v256` (`3.79M`, added to `model.py`): `246.6k/s` avg / `240.2k/s` Kiw (`0.689× / 0.780×`)
+  - Also added `hybrid_1c128_5a192_v256` (`2.96M`), deep 4h schedule **`v18_4h`** (`N: 16→24→32→48→64→96→128→160`, `p_mid=0` after `0.06`, `N=128→160` across the entire `0.72→1.00` WSD-`sqrt` cooldown), `scripts/run_4h_train.sh`, `sf_15` in `scripts/run_eval_ladder.sh`, and unit tests in `tests/test_pipeline.py`.
+
+### 12.2 FIRST 4-HOUR RUNG CHAMPION — `run_4h_1` (`runs/run_4h_1/final.pt`, `hybrid_1c128_4a192_v256` + `v18_4h`)
+- **Totals (`14,385.82s` = `3h 59m 46s` strict from scratch, `seed=4001`, `--replay-cap 4000000`, `0` spikes, `max_gn=1.003`):**
+  - **`5,564,246,675` (`5.564B`) NN evals (`386,787/s` avg, `440,945/s` PEAK!)**, **`1,097,694` games (`94.96M` moves)**, **`135,548` gradient steps**, `28.3 games/s` even at `N=160`, `311.3k` single-thread UCI NPS (`281.9k` Kiwipete).
+- **All-Time Repository Offline Diagnostic Records (`2,500` held-out positions):**
+  - **vs `SF13` PGN:** **`Top1=44.3%`**, **`Top3=74.9%`**, **`Top5=86.7%`**, **`Rank=2.85`**, **`NLL1.0=1.723`**, **`NLL*=1.656`**, **`P<1%=4.7%` / `P<0.5%=3.0%`**, **`WDL_NLL=0.559`**, **`Q_MSE=0.2868`**, **`Jitter=0.0972`**, **`Bias=-0.0022`**.
+  - **vs `SF14` PGN (crushed `run_2h_14` in all 3 phases):** **`Top1=41.6%`** (vs `39.8%`), **`Top5=83.5%`** (vs `81.9%`), **`NLL1.0=1.884`** (`-0.076`), **`NLL*=1.791`** (`-0.054`), **`WDL_NLL=0.674`** (vs `0.733`, `-0.059`), **`Q_MSE=0.2076`** (vs `0.2350`, **`-11.7%`**; mid `0.1940` vs `0.2253`, **`-13.9%`**!), **`ECE=0.032`**, **`Jitter=0.1034`** (`-9.2%`).
+- **Wide-Book Evaluation Ladder (`360/360` clean games, `-concurrency 1`, `3633ab0` UCI defaults, `0` forfeits):**
+  - **vs 2h Champ `run_2h_14` (`4+0.04`, `80g`, `book[0..39]`):** **`30W–15L–35D` (`59.38%`, `+65.9 ± 29.8 Elo`, `nElo +172.8`, `LOS 100.00%`, `16:1` pairs, `0` DD-L, `Ptnml [0, 1, 23, 16, 0]`)!**
+  - **vs 1-core `SF13_1t` (`8+0.08`, `80g`, `book[0..39]`):** **`28W–19L–33D` (`55.62%`, `+39.3 ± 35.7 Elo`, `LOS 98.55%`, `14:5` pairs, `0` DD-L, `Ptnml [0, 5, 21, 14, 0]`)!**
+  - **vs 1-core `SF14_1t` (`8+0.08`, `120g`, `book[0..59]`):** **`25W–41L–54D` (`43.33%`, `-46.6 ± 29.4 Elo`, only `1` DD-L in 120g, `Ptnml [1, 20, 33, 6, 0]` — NEW ALL-TIME RECORD vs `SF14_1t`, `+23.8` over `run_2h_14`!)**
+  - **vs 1-core `SF15_1t` (`8+0.08`, `80g`, `book[0..39]`):** **`13W–36L–31D` (`35.62%`, `-102.8 ± 37.0 Elo`, `2` DD-L, `Ptnml [2, 20, 17, 1, 0]`)** — matching `run_2h_12`'s `SF14` score a full Stockfish generation higher!
+- **120-Game `SF14_1t` Blunder Autopsy:** **`0/41` endgame 1st-loss blunders** (`0.12%` endgame blunder rate, **`90.0%` endgame `SF_T5`**!), opening `Q_MSE_sf` dropped **`-33.9%`** (`0.0531 → 0.0351`), middlegame mistakes dropped **`-22%`** (`2.7% → 2.1%`), middlegame `T_p*=1.30` (exact match to default `--pst 1.30`). Remaining `41` losses split into `22` gradual outplays + `14` middlegame 1st-loss blunders (`67%` raw value blind, `94%` within Top-5 policy).

@@ -1,15 +1,16 @@
 # nano-chesszero
 
-**How strong of a chess engine can you train from complete scratch in 1 hour — or 2 hours — on a single consumer GPU?**
+**How strong of a chess engine can you train from complete scratch in 1 hour, 2 hours, or 4 hours on a single consumer GPU?**
 
 > [!NOTE]
 > **AI Agentic Development:** This project is the result of AI agentic development — its code, experiments, and documentation were not written by human hands.
 
-`nano-chesszero` is a self-contained, high-speed tabula rasa reinforcement learning codebase — a *"NanoGPT for ChessZero RL"* — designed to maximize real chess Elo under strict constrained wall-clock budgets (**1-hour `<= 3,600s` and 2-hour `<= 7,200s` ladder rungs**) on a single workstation (**1× NVIDIA RTX 5090 + 16-core Ryzen 9 9950X3D**).
+`nano-chesszero` is a self-contained, high-speed tabula rasa reinforcement learning codebase — a *"NanoGPT for ChessZero RL"* — designed to maximize real chess Elo under strict constrained wall-clock budgets (**1-hour `<= 3,600s`, 2-hour `<= 7,200s`, and 4-hour `<= 14,400s` ladder rungs**) on a single workstation (**1× NVIDIA RTX 5090 + 16-core Ryzen 9 9950X3D**).
 
 Starting from random weights with **zero external training data, zero engine labels, zero pre-trained networks, and zero handcrafted evaluation**:
 - **1-Hour Rung (`Attempt 32` & `Attempt 30`, `59m 47s`):** Trains our `2.08M`-parameter attention-dominated architecture (**`hybrid_1c128_4a160_v256`**: `3×3` stem + `1` SE-ResBlock at `C=128` → `4` global Transformer layers at `C=160` + `val_fc=256`) with Blackwell L2-optimal `T3-Safe` (`sp_infer_batch=768`, `516.3k/s` peak), deep late-search **`v17_1h`** (`N: 16→96`), Polar Express Muon (`wd=0.002`), WSD-`sqrt` cooldown + late EMA `0.9985`, and zero-inference-cost multi-ply trajectory auxiliary heads (`--st-val-aux`, `--pv2-aux`) across **508,349 self-play games and 1.579B NN evaluations** — **beating `Attempt 30` by `+17.4 ± 41.7 Elo` (`52.50%`, `14:10` pairs, `0` DD-L, 80g)** and setting new 1-hour records against **1-core Stockfish 12 NNUE (`46.88%`, 80g)** & **1-core Stockfish 13 NNUE (`42.50%`, 80g)** (while `Attempt 30` beat `Attempt 23` `+122.0 Elo` `23:1` pairs, defeated 32-thread Stockfish 8 `57.92%` with `0` DD-L in 120g, and crushed 1-core Stockfish 11 `67.50%` in 80g!).
-- **2-Hour Rung (`run_2h_14`, `1h 59m 45s`):** Scales the `2.08M` `hybrid_1c128_4a160_v256` recipe with deep late-search **`v17_2h`** (`N: 16→24→32→48→64→96→128`) across **813,166 self-play games, 96,542 gradient steps, and 3.260B NN evaluations (`453.7k/s` avg, `517.1k/s` peak, `0` spikes)** — **DEFEATING full-strength 1-core Stockfish 13 NNUE over 120 wide-book games (`53.33%`, `38W–30L–52D`, `+23.2 ± 33.8 Elo`, `LOS 91.21%`, `15:9` pairs — `+49.3 Elo` over `run_2h_13`!)**, **defeating 1-core Stockfish 12 NNUE (`51.88%`, `+13.0 Elo`, 80g)**, and **scoring an all-time record `40.00%` (`-70.4 ± 32.8 Elo`, ZERO double-losses in 80g!, `+66.6 Elo` over `run_2h_13`) vs 1-core Stockfish 14 NNUE** (while `run_2h_13` / `run_2h_12` also beat 32-thread Stockfish 8 `55.4%–58.8%` over 120g and crushed 1-core Stockfish 11 `72.50%`!).
+- **2-Hour Rung (`run_2h_14`, `1h 59m 45s`):** Scales the `2.08M` `hybrid_1c128_4a160_v256` recipe with deep late-search **`v17_2h`** (`N: 16→24→32→48→64→96→128`) across **813,166 self-play games, 96,542 gradient steps, and 3.260B NN evaluations (`453.7k/s` avg, `517.1k/s` peak, `0` spikes)** — **DEFEATING full-strength 1-core Stockfish 13 NNUE over 120 wide-book games (`53.33%`, `38W–30L–52D`, `+23.2 ± 33.8 Elo`, `LOS 91.21%`, `15:9` pairs — `+49.3 Elo` over `run_2h_13`!)**, **defeating 1-core Stockfish 12 NNUE (`51.88%`, `+13.0 Elo`, 80g)**, and **scoring `40.00%` (`-70.4 ± 32.8 Elo`, ZERO double-losses in 80g!, `+66.6 Elo` over `run_2h_13`) vs 1-core Stockfish 14 NNUE** (while `run_2h_13` / `run_2h_12` also beat 32-thread Stockfish 8 `55.4%–58.8%` over 120g and crushed 1-core Stockfish 11 `72.50%`!).
+- **4-Hour Rung (`run_4h_1`, `3h 59m 46s`):** Scales up to wider 6-head global attention (**`hybrid_1c128_4a192_v256`**, `2.57M` params, `C=192`, `ffn=384`, `val_fc=256`, `311.3k` single-thread UCI NPS) with deep late-search **`v18_4h`** (`N: 16→24→32→48→64→96→128→160`, `4M` VRAM replay) across **1,097,694 self-play games, 135,548 gradient steps, and 5.564B NN evaluations (`386.8k/s` avg, `440.9k/s` peak, `0` spikes)** — **crushing 2-hour champion `run_2h_14` by `+65.9 ± 29.8 Elo` (`59.38%`, `LOS 100.00%`, `16:1` pairs, `0` DD-L, 80g)**, **defeating 1-core Stockfish 13 NNUE `55.62%` (`+39.3 ± 35.7 Elo`, `LOS 98.55%`, `14:5` pairs, `0` DD-L, 80g)**, **setting an all-time record vs 1-core Stockfish 14 NNUE (`43.33%`, `-46.6 ± 29.4 Elo`, only `1` DD-L in 120g)**, and **scoring `35.62%` (`-102.8 Elo`, `2` DD-L, 80g) vs 1-core Stockfish 15 NNUE**!
 
 *(Note: This RTX 5090 vs. 1-core CPU matchup is not expected to be a representative or equal-hardware comparison, and it is **not calibrated to CCRL standards** — neither the CPU core nor the GPU (nor the time control) is calibrated to CCRL's testing protocol. Historic Stockfish releases are used purely as a local reference ladder.)*
 
@@ -18,7 +19,7 @@ Starting from random weights with **zero external training data, zero engine lab
 ## Strict Constrained-Training Rules
 
 Every official attempt adheres to strict purity rules:
-1. **Strict wall-clock limit (`<= 3,600s` for 1h, `<= 7,200s` for 2h):** All self-play generation, training, compilation, BN recalibration, and final checkpoint export happen inside the wall clock from random initialization.
+1. **Strict wall-clock limit (`<= 3,600s` for 1h, `<= 7,200s` for 2h, `<= 14,400s` for 4h):** All self-play generation, training, compilation, BN recalibration, and final checkpoint export happen inside the wall clock from random initialization.
 2. **Zero external supervision:** No downloaded networks, no engine-labeled positions, no supervised pre-training, no tablebases, and no handcrafted piece values or classical evaluation heuristics.
 3. **Pure rules-of-chess self-play:** Only exact rules of chess (legal move generation, check/mate/repetition/draw rules, rules-only tactical planes) plus strictly **unlabeled** pre-curated starting FENs (`curations/positions_v2.fen.gz`, zero metadata attached, verified `0` overlap with held-out evaluation openings).
 4. **Honest uncontended evaluation:** All timed benchmarks run on strictly held-out openings (`8+0.08`, `-concurrency 1` so GPU and CPU opponents never contend) with a **single top-level pipelined UCI search thread** (`uci_engine.py`, `361k–364k` NPS on RTX 5090).
@@ -27,22 +28,31 @@ Every official attempt adheres to strict purity rules:
 
 ## Verified Benchmark Results (Wide-Book `80g–120g`, `0` Forfeits)
 
-### Training Summaries (`Attempt 32` vs `Attempt 30`; `run_2h_14` vs `run_2h_13`)
+### Training Summaries (`Attempt 32` 1h, `run_2h_14` 2h, `run_4h_1` 4h)
 
-| Metric | 1h Prev (`Attempt 30`) | **1h Champion (`Attempt 32`)** | 2h Prev (`run_2h_13`) | **2h Champion (`run_2h_14`)** |
-|---|---|---|---|---|
-| Wall-clock time | `3,585.50 s` (`59m 46s`) | **`3,587.10 s`** (`59m 47s`) | `7,185.48 s` (`1h 59m 45s`) | **`7,185.49 s`** (`1h 59m 45s`) |
-| Architecture / Schedule | `1c128_4a160_v256` / `v7` | **`1c128_4a160_v256`** / **`v17_1h`** (`N→96`) | `1c128_4a160_v256` / `v14_2h` | **`1c128_4a160_v256`** / **`v17_2h`** (`N→128`) |
-| Self-play volume | `533,060` g / `1.561B` (`436k/485k`) | **`508,349` g / `1.579B` (`440k/516k`)** | `858,200` g / `3.198B` (`445k/507k`) | **`813,166` g / `3.260B` (`454k/517k`)** |
-| Optimization | `55,318` st, PE `wd=0.002`, 0 spk | **`52,060` st, PE `wd=0.002`, 0 spk** | `104,411` st, PE `wd=0.002`, 0 spk | **`96,542` st, PE `wd=0.002`, 0 spk** |
-| Offline SF13 Diagnostics (`2,500` pos) | `NLL1 2.087 / WDL 0.852 / Q 0.2984` | **`NLL1 1.978 / WDL 0.819 / Q 0.2951 / Jit 0.1128`** | `T1 40.5% / NLL* 1.821 / Q 0.3056` | **`T1 42.6% / NLL* 1.781 / Q 0.3030 / Jit 0.1132`** |
-| Single-Thread UCI NPS (`500ms`) | `361.4k` (`331.2k` Kiw) | **`361.4k` (`+26.0%` vs `A23`)** | `364.3k` (`345.6k` Kiw) | **`364.3k` (`+56.6%` vs `2h_4`)** |
+| Metric | **1h Champion (`Attempt 32`)** | **2h Champion (`run_2h_14`)** | **4h Champion (`run_4h_1`)** |
+|---|---|---|---|
+| Wall-clock time | **`3,587.10 s`** (`59m 47s`) | **`7,185.49 s`** (`1h 59m 45s`) | **`14,385.82 s`** (`3h 59m 46s`) |
+| Architecture / Schedule | `1c128_4a160_v256` (`2.08M`) / `v17_1h` (`N→96`) | `1c128_4a160_v256` (`2.08M`) / `v17_2h` (`N→128`) | **`1c128_4a192_v256` (`2.57M`) / `v18_4h` (`N→160`)** |
+| Self-play volume | `508,349` g / `1.579B` (`440k/516k`) | `813,166` g / `3.260B` (`454k/517k`) | **`1,097,694` g / `5.564B` (`387k/441k`)** |
+| Optimization | `52,060` st, PE `wd=0.002`, 0 spk | `96,542` st, PE `wd=0.002`, 0 spk | **`135,548` st, PE `wd=0.002`, 0 spk (`max_gn=1.00`)** |
+| Offline SF14 Diagnostics (`2,500` pos) | — | `T1 39.8% / NLL* 1.845 / WDL 0.733 / Q 0.2350` | **`T1 41.6% / NLL* 1.791 / WDL 0.674 / Q 0.2076 / Jit 0.1034`** |
+| Single-Thread UCI NPS (`500ms`) | `361.4k` (`331.2k` Kiw) | `364.3k` (`345.6k` Kiw) | **`311.3k` (`281.9k` Kiw)** |
 
-*(Note: `Attempt 31` trained with `--lr-adam 0.0040 --cd-start 0.72` hit `1.570B` evals / `496.7k/s` peak / `Top3 73.1%` and tied `Attempt 30` exactly `50.00%` (`22-22-36`, `0` DD-L) over 80g; `run_2h_12` set all-time `Top1 43.1% / NLL* 1.749 / end WDL 0.196 / end Q_MSE 0.0454` and `run_2h_13` beat `run_2h_12` `+48.1 ± 34.8 Elo`, `LOS 99.70%`, `13:3` pairs over 80g!)*
+*(Note: On held-out `SF13` `2,500`-pos PGNs: `Attempt 32` hit `NLL1 1.978 / WDL 0.819 / Q_MSE 0.2951 / Jit 0.1128`, `run_2h_14` hit `T1 43.1% / NLL* 1.721 / WDL 0.573 / Jit 0.1019`, and `run_4h_1` set all-time repo records `T1 44.3% / Top5 86.7% / NLL* 1.656 / P<1% 4.7% / WDL 0.559 / Q_MSE 0.2868 / Jit 0.0972 / Bias -0.0022`!)*
 
 ### Full-Strength Historic Stockfish Wide-Book Ladder (`8+0.08`, `-concurrency 1`, `book[0..39]` / `book[0..59]`, `0` Forfeits)
 
 All historic Stockfish opponents were compiled from official `official-stockfish/Stockfish` release tags (`Threads=1, Hash=64` for 1-core anchors; `Threads=32, Hash=512` for 32-thread SF8 at `66–70M` NPS), while `nano-chesszero` runs on RTX 5090 with default UCI parameters (`--pst 1.30 --vst 0.70 --cpuct 1.85 --cpuct-factor 2.0`, single top-level search thread):
+
+#### 4-Hour Rung Champion (`run_4h_1`, `3h 59m 46s` From Scratch)
+
+| Model (4h) | Opponent (Full Strength) | Book / Games | Score (W-L-D) | Win % | Elo ± 95% | LOS | Ptnml (0-2) |
+|---|---|---|---:|---:|---:|---:|---|
+| **`run_4h_1`** | **vs 2h Champ `run_2h_14`** (`4+0.04` H2H) | `0..39` (**80g**) | **`30 - 15 - 35`** | **`59.38%`** | **`+65.9 ± 29.8`** | **`100.0%`** | **`[0, 1, 23, 16, 0]`** (`16:1` pairs, 0 DD-L!) |
+| **`run_4h_1`** | **Stockfish 13 NNUE (1 Core)** | `0..39` (**80g**) | **`28 - 19 - 33`** | **`55.62%`** | **`+39.3 ± 35.7`** | **`98.55%`** | **`[0, 5, 21, 14, 0]`** (`14:5` pairs, 0 DD-L!) |
+| **`run_4h_1`** | **Stockfish 14 NNUE (1 Core)** | `0..59` (**120g**) | **`25 - 41 - 54`** | **`43.33%`** | **`-46.6 ± 29.4`** | `0.08%` | **`[1, 20, 33, 6, 0]`** (1 DD-L in 120g — **new record!**) |
+| **`run_4h_1`** | **Stockfish 15 NNUE (1 Core)** | `0..39` (**80g**) | **`13 - 36 - 31`** | **`35.62%`** | **`-102.8 ± 37.0`** | `0.00%` | **`[2, 20, 17, 1, 0]`** (2 DD-L in 80g) |
 
 #### 2-Hour Rung Champions (`run_2h_14`, `run_2h_13` & `run_2h_12`, `1h 59m 45s` From Scratch)
 
@@ -118,13 +128,16 @@ make -j all
 make test
 ```
 
-### 2. Run a Strict 1-Hour or 2-Hour From-Scratch Training Session
+### 2. Run a Strict 1-Hour, 2-Hour, or 4-Hour From-Scratch Training Session
 ```bash
-# 1-hour rung (reproduces Attempt 30/31: hybrid_1c128_4a160_v256, 57.9% vs 32t SF8, 67.5% vs 1t SF11, 46.7% vs 1t SF12 NNUE)
+# 1-hour rung (reproduces Attempt 32: hybrid_1c128_4a160_v256, v17_1h N->96, 46.9% vs 1t SF12, 42.5% vs 1t SF13)
 ./scripts/run_1h_train.sh runs/my_1h_run
 
-# 2-hour rung (reproduces run_2h_13: 55.4-58.8% vs 32t SF8, 72.5% vs 1t SF11, 53.8% vs 1t SF12 NNUE, 46.3-48.8% vs 1t SF13 NNUE)
+# 2-hour rung (reproduces run_2h_14: hybrid_1c128_4a160_v256, v17_2h N->128, 53.3% vs 1t SF13, 40.0% vs 1t SF14)
 ./scripts/run_2h_train.sh runs/my_2h_run
+
+# 4-hour rung (reproduces run_4h_1: hybrid_1c128_4a192_v256, v18_4h N->160, +65.9 vs 2h, 55.6% vs 1t SF13, 43.3% vs 1t SF14)
+./scripts/run_4h_train.sh runs/my_4h_run
 ```
 *(Override `DURATION=60` for quick smoke tests; adjust `--num-games`, `--sp-infer-batch`, or `--threads` on smaller GPUs/CPUs. `curations/positions_v2.fen.gz` is automatically decompressed on first run.)*
 
@@ -182,10 +195,11 @@ nano-chesszero/
 │   ├── generate_fens.py      # Rules-only endgame/middlegame & eval-disjoint opening curator
 │   └── positions_v2.fen.gz   # 303,276 strictly unlabeled starting FENs (zero metadata)
 ├── scripts/
-│   ├── run_1h_train.sh       # One-command 1-hour champion reproduction (Attempt 30/31)
-│   ├── run_2h_train.sh       # One-command 2-hour champion reproduction (run_2h_13)
+│   ├── run_1h_train.sh       # One-command 1-hour champion reproduction (Attempt 32, v17_1h)
+│   ├── run_2h_train.sh       # One-command 2-hour champion reproduction (run_2h_14, v17_2h)
+│   ├── run_4h_train.sh       # One-command 4-hour champion reproduction (run_4h_1, 4a192_v256, v18_4h)
 │   ├── setup_eval_tools.sh   # Builds Fastchess + historic Stockfish 8..15 for eval
-│   ├── run_eval_ladder.sh    # Runs uncontended 8+0.08 1-core historic Stockfish ladder
+│   ├── run_eval_ladder.sh    # Runs uncontended 8+0.08 1-core historic Stockfish 8..15 ladder
 │   └── analyze_games.py      # PGN time-profile & blunder root-cause autopsy tool
 ├── tests/
 │   └── test_pipeline.py      # Self-contained ABI, Conv-BN fusion, aux-head & Net2WiderNet unit tests

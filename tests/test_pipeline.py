@@ -329,10 +329,45 @@ def test_phase_j0_features():
     print("[PASS] Phase J0 features (add_pinned ABI, opp3/st4/st20 aux, 3 new arches, v16_1h) verified.")
 
 
+def test_4h_rung_features():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    for arch in ("hybrid_1c128_5a192_v256", "hybrid_1c128_4a224_v256", "hybrid_1c128_4a256_v256"):
+        m = build_model(arch, in_c=34, use_tac_aux=True, use_opp_aux=True, use_st_val=True,
+                        use_fut2_aux=True, use_tac2_aux=True, use_pv2_aux=True).to(device).eval()
+        inf = copy.deepcopy(m).eval()
+        syncer = FusedInferSyncer(inf, m, is_nhwc=(device == "cuda"))
+        assert len(syncer.fused_pairs) == 3
+        x = torch.randn(2, 34, 8, 8, device=device)
+        if device == "cuda":
+            m = m.to(memory_format=torch.channels_last)
+            inf = inf.to(memory_format=torch.channels_last)
+            x = x.to(memory_format=torch.channels_last)
+        with torch.no_grad():
+            p0, w0, _ = m.forward_infer(x)
+            p1, w1, _ = inf.forward_infer(x)
+        assert (p0 - p1).abs().max().item() < 2e-3 and (w0 - w1).abs().max().item() < 2e-3
+
+    dummy_4h = SimpleNamespace(
+        no_curriculum=False, schedule="v18_4h", sp_resign_thresh=0.90,
+        sp_resign_frac=0.06, p_full=1.0, td_lambda=0.97,
+        dynamic_sims=False, n_fast=24, n_full=24,
+    )
+    assert get_curriculum_stage(0.01, dummy_4h) == (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, 1.0, 12, 1.0)
+    assert get_curriculum_stage(0.04, dummy_4h) == (0.15, 0.18, 0.42, 0.25, 180, 2.0, 0.42, 24, 24, 1.0, 10, 1.0)
+    assert get_curriculum_stage(0.10, dummy_4h) == (0.04, 0.00, 0.74, 0.22, 230, 0.90, 0.38, 32, 32, 1.0, 8, 0.97)
+    assert get_curriculum_stage(0.30, dummy_4h) == (0.04, 0.00, 0.74, 0.22, 260, 0.90, 0.36, 48, 48, 1.0, 6, 0.97)
+    assert get_curriculum_stage(0.50, dummy_4h) == (0.03, 0.00, 0.75, 0.22, 260, 0.90, 0.35, 64, 64, 1.0, 6, 0.97)
+    assert get_curriculum_stage(0.65, dummy_4h) == (0.03, 0.00, 0.75, 0.22, 260, 0.90, 0.35, 96, 96, 1.0, 5, 0.97)
+    assert get_curriculum_stage(0.80, dummy_4h) == (0.03, 0.00, 0.75, 0.22, 260, 0.90, 0.34, 128, 128, 1.0, 5, 0.97)
+    assert get_curriculum_stage(0.95, dummy_4h) == (0.03, 0.00, 0.75, 0.22, 260, 0.90, 0.34, 160, 160, 1.0, 4, 0.97)
+    print("[PASS] 4h rung features (5a192/4a224/4a256 arches, v18_4h N->160 schedule) verified.")
+
+
 if __name__ == "__main__":
     test_cpp_libraries()
     test_model_and_fused_syncer()
     test_net2wider_exactness_and_grads()
     test_phase_i0b_features()
     test_phase_j0_features()
+    test_4h_rung_features()
     print("\nALL NANO-CHESSZERO TESTS PASSED!")
