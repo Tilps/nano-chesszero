@@ -591,3 +591,13 @@ All 10m arch probes used mandatory 45s Triton cache prewarm (`t_w < 10s`), `seed
   - vs **1-core `Stockfish 12 NNUE` (`80g`, `book[0..39]`):** **`25W–22L–33D` (`51.88%`, `+13.0 ± 46.0 Elo`, `LOS 71.20%`, `Ptnml [1, 9, 17, 12, 1]`)**
   - vs **1-core `Stockfish 14 NNUE` (`80g`, `book[0..39]`):** **`17W–33L–30D` (`40.00%`, `-70.4 ± 32.8 Elo`, `Ptnml [0, 18, 20, 2, 0]` — ZERO DD-L in 80g, `+66.6 Elo` over `run_2h_13`!!)**
 - **120-Game `SF13_1t` Blunder Autopsy (`scripts/analyze_games.py`):** Confirmed `v17_2h` directly cured our #1 middlegame value bottleneck — **`mid Q_MSE_sf` dropped `-23.5%` (`0.0810 → 0.0620`)**, `mid Q_MSE_z` dropped `-17.0%` (`0.3020 → 0.2506`), `open SF_T1` jumped `+3.0%` (`42.2% → 45.2%`), middlegame blunder rate dropped `-22%` (`0.74% → 0.58%`), 1st-loss middlegame blunders were cut in half (`12 → 6`), and total losses dropped `-33%` (`45 → 30`)!
+
+### 11.4 Calibrated `--pst` Verification on `run_2h_14` & 1-Hour Backport **`Attempt 32`** (`v17_1h` Deep `N=16→96`) — NEW 1-HOUR CHAMPION!
+- **Calibrated `--pst` check on `run_2h_14` (`T_p*=1.54`):** `60g` screen (`book[200..229]`): `--pst 1.18` `+17.4 ± 40.7` (`52.5%`, 0 DD-L), `--pst 1.22` `-5.8 ± 49.8`; **held-out `80g` confirmation (`book[0..39]`):** `--pst 1.18` vs `1.30` tied **`50.00%` (`18-18-44`, `0.0 ± 34.2`, 0 DD-L)** -> kept clean default `--pst 1.30`.
+- **NEW ALL-TIME 1-HOUR CHAMPION — `Attempt 32` (`runs/attempt_32/final.pt`, `v17_1h` deep `N: 16→24→32→48→64→96`, `3,587.1s`, `seed=3201`, `0` spikes):**
+  - **All-Time 1h Volume Record:** **`1,578,583,006` (`1.579B`) evals (`440.1k/s` avg, `516.3k/s` PEAK)**, `52,060` steps, `508,349` games.
+  - **Shattered Every 1h SF13 Value & Calibration Record (`2,500` held-out SF13 positions):** **`WDL_NLL=0.819`** (vs `A30 0.852`, tied with 2h `r2h12`!), **`Q_MSE=0.2951`** (vs `A30 0.2984`, beating even 2h `r2h14 0.3030`!), **`ECE=0.012`** (vs `0.020`), **`Jitter=0.1128`** (all-time record!), **`NLL1.0=1.978`** (vs `2.087`), **`P<1%=7.3% / P<0.5%=4.8%`** (`-26%` fewer blind spots!).
+  - **3-for-3 Wide-Book Confirmation (`book[0..39]`, `240/240` clean games, `0` forfeits):**
+    - vs **`Attempt 30`** (`4+0.04` H2H, `80g`): **`26W–22L–32D` (`52.50%`, `+17.4 ± 41.7 Elo`, `LOS 79.49%`, `14:10` pairs, `0` DD-L!)**
+    - vs **1-core `SF12_1t`** (`8+0.08`, `80g`): **`22W–27L–31D` (`46.88%`, `-21.7 ± 47.4 Elo`, new 1h record vs `A30`'s `46.25%`!)**
+    - vs **1-core `SF13_1t`** (`8+0.08`, `80g`): **`17W–29L–34D` (`42.50%`, `-52.5 ± 46.7 Elo`, new 1h record vs `A30`'s `41.88%`!)**

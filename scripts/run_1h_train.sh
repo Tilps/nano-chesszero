@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Reproduce our 1-hour from-scratch tabula rasa RL champion (Attempt 30 / Attempt 31 unified recipe:
-# hybrid_1c128_4a160_v256, 2.08M params, T3-Safe L2-optimal B=768, --st-val-aux --pv2-aux, Polar Express, WSD-sqrt):
-#   - 1.561B-1.570B evals (436-438k/s avg, 485-497k/s peak), ~55.5k steps, ~533k games, 0 spikes.
-#   - Confirmed wide-book (80-120g, 0 forfeits): +122.0 Elo (66.88%, 23:1 pairs) vs Attempt 23;
-#     57.92% (+55.5 Elo, LOS 99.77%, 0 DD-L in 120g!) vs 32-thread Stockfish 8 (66-70M NPS);
-#     67.50% (+127.0 Elo, 22:1 pairs, 80g) vs 1-core SF11; 46.67% (120g) vs 1-core SF12 NNUE; 41.88% (80g) vs 1-core SF13 NNUE.
+# Reproduce our 1-hour from-scratch tabula rasa RL champion (Attempt 32:
+# hybrid_1c128_4a160_v256, 2.08M params, T3-Safe L2-optimal B=768, v17_1h deep N->96, --st-val-aux --pv2-aux, Polar Express, WSD-sqrt):
+#   - 1.579B evals (440.1k/s avg, 516.3k/s peak), 52,060 steps, 508,349 games, 0 spikes, all-time 1h SF13 WDL=0.819 / Q_MSE=0.2951 / ECE=0.012 / Jit=0.1128.
+#   - Confirmed wide-book (80g, 0 forfeits): beat Attempt 30 +17.4 +/- 41.7 Elo (52.50%, 14:10 pairs, 0 DD-L, 80g @ 4+0.04);
+#     46.88% (-21.7 Elo, 80g) vs 1-core SF12 NNUE; 42.50% (-52.5 Elo, 80g) vs 1-core SF13 NNUE (new 1h records on both!).
+#   - (Previous 1h champ Attempt 30 also beat 32-thread SF8 57.92% / 0 DD-L in 120g and crushed 1-core SF11 67.50% in 80g.)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +33,7 @@ exec "$PYTHON" train.py \
   --pv2-aux \
   --max-autotune \
   --fens curations/positions_v2.fen \
-  --schedule v7 \
+  --schedule v17_1h \
   --mode 1 \
   --gumbel-m 12 \
   --gumbel-c-scale 0.5 \
@@ -68,4 +68,4 @@ exec "$PYTHON" train.py \
   --td-lambda 0.97 \
   --surprise-weight 0.0 \
   --save-every 900 \
-  --seed 3101
+  --seed 3201
