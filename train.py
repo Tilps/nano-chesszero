@@ -706,6 +706,69 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
 
+    if args.schedule == "v19_4h":
+        # Front-loaded 4h schedule: compresses N=16..48 to first 48m (0.00-0.20), reaches N=128 BEFORE cooldown (0.58),
+        # and runs the ENTIRE 0.72->1.00 WSD-sqrt cooldown (67m) on N=160 deep tactical targets!
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.02:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.05:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.11:
+            return (0.04, 0.00, 0.74, 0.22, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.20:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.40:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.58:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
+        else:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 160, 160, args.p_full, 4, args.td_lambda)
+
+    if args.schedule == "v19_4h_n192":
+        # v19_4h with final 33.6m (0.86->1.00) pushed to ultra-deep N=192
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.02:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.05:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.11:
+            return (0.04, 0.00, 0.74, 0.22, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.20:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.40:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.58:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
+        elif frac < 0.86:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 160, 160, args.p_full, 4, args.td_lambda)
+        else:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 192, 192, args.p_full, 4, args.td_lambda)
+
+    if args.schedule == "v18_4h_n192":
+        # Exact v18_4h high-volume foundation (0.00->0.72: N=16->96, ~116k steps) + deeper N=160->192 cooldown polish
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.02:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.06:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.18:
+            return (0.04, 0.00, 0.74, 0.22, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.36:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.56:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+        elif frac < 0.86:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 160, 160, args.p_full, 5, args.td_lambda)
+        else:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 192, 192, args.p_full, 4, args.td_lambda)
+
     if args.schedule == "v18_4h":
         # High-volume 4h schedule for hybrid_1c128_4a192_v256 (~400k/s, ~5.7B evals):
         # crisp early bootstrap -> N=96 pre-cooldown -> N=128->160 deep tactical polish across 0.72->1.00 cooldown
@@ -1140,6 +1203,7 @@ def main():
     ap.add_argument("--fp16-infer", action="store_true", help="Use FP16 for self-play inference shadow model")
     ap.add_argument("--fp8-infer", action="store_true", help="Use Blackwell FP8 (torch._scaled_mm) for self-play inference Linear layers")
     ap.add_argument("--max-autotune", action="store_true", help="Use Conv-BN fusion + max-autotune compilation for self-play inference")
+    ap.add_argument("--inductor-tune", action="store_true", help="Enable Inductor aggressive_fusion + coordinate_descent_tuning for 4h+ runs (default OFF)")
     ap.add_argument("--no-sp-cudagraph", action="store_true", help="Disable raw dual-slot torch.cuda.CUDAGraph() in self-play inference (fallback to legacy torch.compile)")
     ap.add_argument("--grow-arch", type=str, default="", help="Comma-separated target arch(s) for exact Net2WiderNet mid-run width growth (e.g. hybrid_6c2a_160)")
     ap.add_argument("--grow-frac", type=str, default="0.33", help="Comma-separated wall-time fractions to trigger each --grow-arch stage")
@@ -1189,6 +1253,7 @@ def main():
     ap.add_argument("--batch-size", type=int, default=1024)
     ap.add_argument("--sample-reuse", type=float, default=3.0)
     ap.add_argument("--sample-reuse-late", type=float, default=0.0, help="Optional late-run sample_reuse after --reuse-late-frac")
+    ap.add_argument("--sample-reuse-cd", type=float, default=0.0, help="Optional cooldown sample_reuse after cd_start (0=keep late reuse)")
     ap.add_argument("--reuse-late-frac", type=float, default=0.36)
     ap.add_argument("--replay-cap", type=int, default=1_500_000)
     ap.add_argument("--replay-recency-pow", type=float, default=1.0, help="Replay offset sampling power (1.0=uniform, >1.0 weights recent samples higher)")
@@ -1205,6 +1270,7 @@ def main():
     ap.add_argument("--lr-adam", type=float, default=1.5e-3)
     ap.add_argument("--wd-adam", type=float, default=1e-4, help="Decoupled weight decay for AdamW parameter groups")
     ap.add_argument("--val-wd", type=float, default=0.0, help="Decoupled AdamW weight decay specifically for val_proj/val_fc (0.0=use --wd-adam)")
+    ap.add_argument("--rel-bias-wd", type=float, default=0.0, help="Decoupled AdamW weight decay specifically for attns.*.rel_bias (0.0=legacy nodecay)")
     ap.add_argument("--ema-decay", type=float, default=0.995)
     ap.add_argument("--ema-decay-cd", type=float, default=0.0, help="EMA decay during cooldown (0.0=keep --ema-decay; >0 ramps SWA decay during cooldown)")
     ap.add_argument("--tail-swa-frac", type=float, default=0.0, help="If >0 (e.g. 0.88), reset EMA once at this frac and compute exact arithmetic mean over final tail")
@@ -1212,7 +1278,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_1h", "v17_2h", "v18_4h", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_1h", "v17_2h", "v18_4h", "v18_4h_n192", "v19_4h", "v19_4h_n192", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
@@ -1226,6 +1292,12 @@ def main():
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
+
+    if args.inductor_tune:
+        import torch._inductor.config as _icfg
+        _icfg.aggressive_fusion = True
+        _icfg.coordinate_descent_tuning = True
+        print("[INDUCTOR] Enabled aggressive_fusion + coordinate_descent_tuning", flush=True)
 
     # 1. Build models (with optional --resume-ckpt continuation support)
     resume_ckpt = None
@@ -1351,6 +1423,7 @@ def main():
                 weight_decay=args.wd_adam,
                 weight_decay_muon=args.wd_muon,
                 weight_decay_val=args.val_wd,
+                weight_decay_rel_bias=args.rel_bias_wd,
                 cautious_wd=args.cwd,
                 val_fc_muon=args.val_fc_muon,
                 polar_express=args.polar_express,
@@ -1808,7 +1881,13 @@ def main():
             t_pop_acc += time.perf_counter() - tp0
 
             # ---- B. Zero-Stall GPU Training Steps ----
-            cur_reuse = args.sample_reuse_late if (args.sample_reuse_late > 0.0 and frac >= args.reuse_late_frac) else args.sample_reuse
+            cd_start = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
+            if args.sample_reuse_cd > 0.0 and frac >= cd_start:
+                cur_reuse = args.sample_reuse_cd
+            elif args.sample_reuse_late > 0.0 and frac >= args.reuse_late_frac:
+                cur_reuse = args.sample_reuse_late
+            else:
+                cur_reuse = args.sample_reuse
             if replay.size >= 4096 and pending_new_samples * cur_reuse >= args.batch_size:
                 t1 = time.perf_counter()
                 if args.sp_interleave:
@@ -1819,7 +1898,6 @@ def main():
                 pending_new_samples -= (n_steps * args.batch_size) / cur_reuse
 
                 model.train()
-                cd_start = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
                 eff_st_val_w = compute_st_val_weight(frac, cd_start, args.st_val_weight, args.st_val_cd_min)
                 if eff_st_val_w != last_st_val_w:
                     st_val_w_gpu.fill_(eff_st_val_w)

@@ -150,9 +150,9 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
     dst.pos_emb.data.zero_()
     dst.pos_emb.data[:, :, :c_old].copy_(src.pos_emb.detach())
 
-    # 4. Attention blocks (same head_dim hd = 32 across C=128/160/192)
-    assert len(dst.attns) == len(src.attns)
-    for a_dst, a_src in zip(dst.attns, src.attns):
+    # 4. Attention blocks (same head_dim hd = 32 across C=128/160/192/224/256; supports exact Net2DeeperNet when len(dst) > len(src)!)
+    assert len(dst.attns) >= len(src.attns)
+    for a_dst, a_src in zip(dst.attns[:len(src.attns)], src.attns):
         assert a_dst.hd == a_src.hd
         hd = a_src.hd
         h_old, h_new = a_src.heads, a_dst.heads
@@ -190,6 +190,15 @@ def widen_hybrid_model(src: HybridConvAttnNet, dst: HybridConvAttnNet, init_std:
 
         a_dst.w3.weight.data.zero_()
         a_dst.w3.weight.data[:c_old, :ffn_old].copy_(a_src.w3.weight.detach())
+
+    # Extra appended attention layers (Net2DeeperNet): exact zero-residual identity (o_proj=0, w3=0)
+    # with non-zero qkv/w12 init so step-1 gradients flow immediately into o_proj and w3!
+    for a_dst in dst.attns[len(src.attns):]:
+        a_dst.o_proj.weight.data.zero_()
+        if hasattr(a_dst, "w3"):
+            a_dst.w3.weight.data.zero_()
+        elif hasattr(a_dst, "w2"):
+            a_dst.w2.weight.data.zero_()
 
     # 5. Final RMSNorm
     _pad_rmsnorm(dst.norm_f, src.norm_f, c_old, c_new)

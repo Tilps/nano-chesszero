@@ -360,7 +360,50 @@ def test_4h_rung_features():
     assert get_curriculum_stage(0.65, dummy_4h) == (0.03, 0.00, 0.75, 0.22, 260, 0.90, 0.35, 96, 96, 1.0, 5, 0.97)
     assert get_curriculum_stage(0.80, dummy_4h) == (0.03, 0.00, 0.75, 0.22, 260, 0.90, 0.34, 128, 128, 1.0, 5, 0.97)
     assert get_curriculum_stage(0.95, dummy_4h) == (0.03, 0.00, 0.75, 0.22, 260, 0.90, 0.34, 160, 160, 1.0, 4, 0.97)
-    print("[PASS] 4h rung features (5a192/4a224/4a256 arches, v18_4h N->160 schedule) verified.")
+
+    # Verify Net2DeeperNet (4a192 -> 5a192) exact 0.0 function preservation + step-1 new-layer grads
+    src_4 = build_model("hybrid_1c128_4a192_v256", in_c=34, use_st_val=True, use_pv2_aux=True).to(device).eval()
+    dst_5 = build_model("hybrid_1c128_5a192_v256", in_c=34, use_st_val=True, use_pv2_aux=True).to(device).eval()
+    for p in src_4.parameters():
+        if p.ndim >= 2:
+            torch.nn.init.normal_(p, 0.0, 0.04)
+    widen_hybrid_model(src_4, dst_5, init_std=0.02)
+    x = torch.randn(2, 34, 8, 8, device=device)
+    with torch.no_grad():
+        p0, w0, _ = src_4.forward_infer(x)
+        p1, w1, _ = dst_5.forward_infer(x)
+    assert (p0 - p1).abs().max().item() < 1e-4 and (w0 - w1).abs().max().item() < 1e-4
+    dst_5.train()
+    o5 = dst_5.forward_train(x)
+    (o5["pol"].pow(2).mean() + o5["wdl"].pow(2).mean()).backward()
+    assert dst_5.attns[4].o_proj.weight.grad.abs().sum().item() > 0.0
+    assert dst_5.attns[4].w3.weight.grad.abs().sum().item() > 0.0
+
+    # Verify MuonAdamW weight_decay_rel_bias routing
+    opt_rb = MuonAdamW(src_4, lr_muon=0.025, lr_adam=0.004, weight_decay_rel_bias=0.01)
+    rb_groups = [pg for pg in opt_rb.adam.param_groups if abs(pg["weight_decay"] - 0.01) < 1e-9]
+    assert len(rb_groups) == 1 and len(rb_groups[0]["params"]) == 4
+
+    # Verify v19_4h & v19_4h_n192 schedule transitions
+    dummy_19 = SimpleNamespace(
+        no_curriculum=False, schedule="v19_4h_n192", sp_resign_thresh=0.90,
+        sp_resign_frac=0.05, p_full=1.0, td_lambda=0.97,
+        dynamic_sims=False, n_fast=24, n_full=24,
+    )
+    assert get_curriculum_stage(0.15, dummy_19)[7] == 48
+    assert get_curriculum_stage(0.65, dummy_19)[7] == 128
+    assert get_curriculum_stage(0.80, dummy_19)[7] == 160
+    assert get_curriculum_stage(0.95, dummy_19)[7] == 192
+    dummy_18n = SimpleNamespace(
+        no_curriculum=False, schedule="v18_4h_n192", sp_resign_thresh=0.90,
+        sp_resign_frac=0.06, p_full=1.0, td_lambda=0.97,
+        dynamic_sims=False, n_fast=24, n_full=24,
+    )
+    assert get_curriculum_stage(0.30, dummy_18n)[7] == 48
+    assert get_curriculum_stage(0.65, dummy_18n)[7] == 96
+    assert get_curriculum_stage(0.80, dummy_18n)[7] == 160
+    assert get_curriculum_stage(0.95, dummy_18n)[7] == 192
+    print("[PASS] 4h rung features (5a192/4a224/4a256, Net2DeeperNet, rel_bias_wd, v18/v19_4h) verified.")
 
 
 if __name__ == "__main__":

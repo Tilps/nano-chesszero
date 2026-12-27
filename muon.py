@@ -56,6 +56,7 @@ class MuonAdamW:
         weight_decay: float = 1e-4,
         weight_decay_muon: float | None = None,
         weight_decay_val: float = 0.0,
+        weight_decay_rel_bias: float = 0.0,
         ns_steps: int = 5,
         cautious_wd: bool = False,
         val_fc_muon: bool = False,
@@ -67,6 +68,7 @@ class MuonAdamW:
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
         adam_val_decay: List[torch.nn.Parameter] = []
+        adam_rel_bias_decay: List[torch.nn.Parameter] = []
         adam_nodecay: List[torch.nn.Parameter] = []
 
         head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "opt_pol_", "pv2_", "opp3_", "val_proj", "policy_head", "tac_head")
@@ -79,6 +81,8 @@ class MuonAdamW:
             is_head_or_embed = any(k in name for k in head_keys)
             if (p.ndim == 2 or p.ndim == 4) and not is_head_or_embed and min(p.shape[0], p.numel() // p.shape[0]) >= 16:
                 muon_params.append(p)
+            elif weight_decay_rel_bias > 0.0 and "rel_bias" in name:
+                adam_rel_bias_decay.append(p)
             elif p.ndim >= 2 and "norm" not in name and "bias" not in name:
                 if weight_decay_val > 0.0 and ("val_proj" in name or "val_fc" in name):
                     adam_val_decay.append(p)
@@ -95,6 +99,7 @@ class MuonAdamW:
         self.weight_decay = weight_decay
         self.weight_decay_muon = weight_decay if weight_decay_muon is None else weight_decay_muon
         self.weight_decay_val = weight_decay_val
+        self.weight_decay_rel_bias = weight_decay_rel_bias
         self.ns_steps = ns_steps
         self.cautious_wd = cautious_wd
         self.polar_express = polar_express
@@ -132,6 +137,8 @@ class MuonAdamW:
         ]
         if adam_val_decay:
             adam_groups.append({"params": adam_val_decay, "weight_decay": weight_decay_val})
+        if adam_rel_bias_decay:
+            adam_groups.append({"params": adam_rel_bias_decay, "weight_decay": weight_decay_rel_bias})
 
         self.adam = torch.optim.AdamW(
             adam_groups,
