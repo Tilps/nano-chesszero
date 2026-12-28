@@ -403,18 +403,29 @@ def verify_export(
             "isready\n"
             "position startpos\n"
             "go nodes 1\n"
-            "quit\n"
         )
-        p = subprocess.run(cmd, input=uci, capture_output=True, text=True, timeout=180)
-        if p.returncode != 0:
-            raise RuntimeError(f"lc0 verification failed (rc={p.returncode}):\n{p.stderr[-500:]}")
-        m_wdl = re.search(r"wdl (\d+) (\d+) (\d+)", p.stdout)
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        proc.stdin.write(uci)
+        proc.stdin.flush()
+        out_lines: list[str] = []
+        for ln in proc.stdout:
+            out_lines.append(ln)
+            if ln.startswith("bestmove"):
+                break
+        proc.stdin.write("quit\n")
+        proc.stdin.flush()
+        rest_out, err_txt = proc.communicate(timeout=180)
+        stdout_txt = "".join(out_lines) + rest_out
+        if proc.returncode != 0:
+            raise RuntimeError(f"lc0 verification failed (rc={proc.returncode}):\n{err_txt[-500:]}")
+        m_wdl = re.search(r"wdl (\d+) (\d+) (\d+)", stdout_txt)
         if not m_wdl:
-            raise RuntimeError(f"lc0 produced no WDL output:\n{p.stdout[-500:]}")
+            raise RuntimeError(f"lc0 produced no WDL output:\n{stdout_txt[-500:]}")
         lc0_wdl = np.array([int(x) / 1000.0 for x in m_wdl.groups()], dtype=np.float32)
         mvs = [
             (float(mm.group(3)), mm.group(1))
-            for ln in p.stdout.splitlines()
+            for ln in stdout_txt.splitlines()
             for mm in [re.search(r"info string\s+(\S+)\s+\(\s*(\d+)\s*\).*?\(P:\s*([0-9.]+)%\)", ln)]
             if mm and mm.group(1) != "node"
         ]

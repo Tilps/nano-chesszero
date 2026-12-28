@@ -403,6 +403,17 @@ def test_4h_rung_features():
     assert get_curriculum_stage(0.65, dummy_18n)[7] == 96
     assert get_curriculum_stage(0.80, dummy_18n)[7] == 160
     assert get_curriculum_stage(0.95, dummy_18n)[7] == 192
+    for sched, expected in (("v18_1h", (64, 96, 128)), ("v18_2h", (64, 128, 160))):
+        d_s = SimpleNamespace(
+            no_curriculum=False, schedule=sched, sp_resign_thresh=0.90,
+            sp_resign_frac=0.10, p_full=1.0, td_lambda=0.97,
+            dynamic_sims=False, n_fast=24, n_full=24,
+        )
+        assert (
+            get_curriculum_stage(0.68, d_s)[7],
+            get_curriculum_stage(0.80, d_s)[7],
+            get_curriculum_stage(0.95, d_s)[7],
+        ) == expected
 
     # Verify Q-decorrelation hooks (lr_val routing, val_dropout infer-free, compute_loss val_weight masking)
     m_vd = build_model("hybrid_1c128_4a192_v256", in_c=34, val_dropout=0.20).to(device)

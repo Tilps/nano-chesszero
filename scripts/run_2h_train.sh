@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Reproduce our 2-hour from-scratch tabula rasa RL champion (run_2h_14:
-# hybrid_1c128_4a160_v256, 2.08M params, T3-Safe L2-optimal B=768, v17_2h deep N->128, --st-val-aux --pv2-aux, Polar Express, WSD-sqrt):
-#   - 3.260B evals (453.7k/s avg, 517.1k/s peak), 96,542 steps, 813,166 games, 0 spikes, all-time SF13 NLL1.0=1.884 / NLL*=1.781 / Top1=42.6%.
-#   - Confirmed wide-book (80-120g, 0 forfeits): DEFEATED 1-core Stockfish 13 NNUE 53.33% (38-30-52, +23.2 +/- 33.8 Elo, LOS 91.21%, 15:9 pairs, 120g!);
-#     51.88% (+13.0 Elo, 80g) vs 1-core SF12 NNUE; 40.00% (-70.4 Elo, 0 DD-L in 80g!, +66.6 Elo over run_2h_13) vs 1-core SF14 NNUE;
-#     tied run_2h_13 50.00% (20-20-40, 8:7 pairs, 80g @ 4+0.04) while cutting SF13 middlegame Q_MSE_sf -23.5% (0.0810 -> 0.0620).
+# Reproduce our 2-hour from-scratch tabula rasa RL champion (run_2h_15:
+# hybrid_1c128_4a160_v256, 2.08M params, T3-Safe L2-optimal B=768, v18_2h deep N->160, --rel-bias-wd 0.003, --val-dropout 0.15, --st-val-aux --pv2-aux, Polar Express, WSD-sqrt):
+#   - 3.296B evals (458.7k/s avg, 537.0k/s peak), 93,262 steps, 790,386 games, 0 spikes; rel_bias norms tamed to [185, 211, 308, 315].
+#   - Confirmed wide-book (280g, 0 forfeits): DEFEATED previous 2h champ run_2h_14 55.00% (22-14-44, +34.9 +/- 37.0 Elo, nElo +72.5, LOS 96.89%, 12:5 pairs, 0 DD-L, 80g @ 4+0.04);
+#     matched 1-core SF13 NNUE 49.58% (39-40-41, -2.9 +/- 37.4 Elo, 0 DD-L / 3 DD-W in 120g!, 51% value-blind rate & 91.4% end SF_T5);
+#     39.38% (-75.0 +/- 41.8 Elo, 80g @ 8+0.08) vs 1-core SF14 NNUE.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,7 +33,7 @@ exec "$PYTHON" train.py \
   --pv2-aux \
   --max-autotune \
   --fens curations/positions_v2.fen \
-  --schedule v17_2h \
+  --schedule v18_2h \
   --mode 1 \
   --gumbel-m 12 \
   --gumbel-c-scale 0.5 \
@@ -59,6 +59,8 @@ exec "$PYTHON" train.py \
   --lr-adam 0.0040 \
   --wd-adam 0.0001 \
   --val-wd 0.01 \
+  --rel-bias-wd 0.003 \
+  --val-dropout 0.15 \
   --lr-sched sqrt \
   --cd-start 0.72 \
   --ema-decay 0.996 \
@@ -68,4 +70,4 @@ exec "$PYTHON" train.py \
   --td-lambda 0.97 \
   --surprise-weight 0.0 \
   --save-every 1800 \
-  --seed 2014
+  --seed 2015
