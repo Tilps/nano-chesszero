@@ -439,6 +439,40 @@ def test_4h_rung_features():
     print("[PASS] 4h rung & Q-decorrelation features (val_weight_q, lr_val, val_dropout, draw_adj, v18/v19_4h) verified.")
 
 
+def test_lc0_export_adapter():
+    import tempfile
+    from export_lc0 import _ExportRMSNorm, export_model_to_lc0_pbgz, verify_export
+    from model import RMSNorm
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    # 1. Verify _ExportRMSNorm is overflow-proof up to FP16 max (|x|=30,000) & NaN-free on all-zero rows
+    rn = RMSNorm(160).to(device)
+    ern = _ExportRMSNorm(rn, fp16_safe=True).to(device=device, dtype=torch.float16)
+    x_ext = torch.zeros((2, 64, 160), device=device, dtype=torch.float16)
+    x_ext[0] = torch.randn((64, 160), device=device, dtype=torch.float16) * 3000.0
+    x_ext[0, 0, 0] = 30000.0
+    y_ext = ern(x_ext)
+    assert torch.isfinite(y_ext).all() and (y_ext[1] == 0).all()
+
+    # 2. Verify FP16 & FP32 Lc0 Format-7 ONNX export + parity (vst=0.70) without mutating core model
+    m = build_model("hybrid_1c128_4a160_v256", in_c=34, use_tac_aux=True, use_opp_aux=True,
+                    use_st_val=True, use_pv2_aux=True).to(device).eval()
+    for p in m.parameters():
+        if p.ndim >= 2:
+            torch.nn.init.normal_(p, 0.0, 0.04)
+    n_rn_before = sum(1 for mod in m.modules() if isinstance(mod, RMSNorm))
+    with tempfile.TemporaryDirectory() as td:
+        for fp16 in (True, False):
+            out_p = Path(td) / f"test_{'fp16' if fp16 else 'fp32'}.pb.gz"
+            ob = export_model_to_lc0_pbgz(m, out_p, fp16=fp16, vst=0.70, device=device)
+            assert out_p.exists() and out_p.stat().st_size > 100_000
+            st = verify_export(m, ob, fp16=fp16, vst=0.70, out_path=out_p)
+            assert st["onnx_check"] == "PASS"
+    n_rn_after = sum(1 for mod in m.modules() if isinstance(mod, RMSNorm))
+    assert n_rn_before == n_rn_after
+    print("[PASS] Lc0 ONNX export adapter (FP16/FP32, vst=0.70, amax-RMSNorm overflow-proof, zero core mutation) verified.")
+
+
 if __name__ == "__main__":
     test_cpp_libraries()
     test_model_and_fused_syncer()
@@ -446,4 +480,5 @@ if __name__ == "__main__":
     test_phase_i0b_features()
     test_phase_j0_features()
     test_4h_rung_features()
+    test_lc0_export_adapter()
     print("\nALL NANO-CHESSZERO TESTS PASSED!")
