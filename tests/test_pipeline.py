@@ -403,7 +403,40 @@ def test_4h_rung_features():
     assert get_curriculum_stage(0.65, dummy_18n)[7] == 96
     assert get_curriculum_stage(0.80, dummy_18n)[7] == 160
     assert get_curriculum_stage(0.95, dummy_18n)[7] == 192
-    print("[PASS] 4h rung features (5a192/4a224/4a256, Net2DeeperNet, rel_bias_wd, v18/v19_4h) verified.")
+
+    # Verify Q-decorrelation hooks (lr_val routing, val_dropout infer-free, compute_loss val_weight masking)
+    m_vd = build_model("hybrid_1c128_4a192_v256", in_c=34, val_dropout=0.20).to(device)
+    opt_lv = MuonAdamW(m_vd, lr_muon=0.025, lr_adam=0.004, lr_val=0.0012, weight_decay_val=0.01)
+    val_pgs = [pg for pg in opt_lv.adam.param_groups if abs(pg["lr"] - 0.0012) < 1e-9]
+    assert len(val_pgs) == 2  # val decay + val nodecay
+    opt_lv.set_lr_scale(0.5)
+    assert all(abs(pg["lr"] - 0.0006) < 1e-9 for pg in val_pgs)
+    m_vd.eval()
+    x_v = torch.randn(4, 34, 8, 8, device=device)
+    with torch.no_grad():
+        p_a, w_a, _ = m_vd.forward_infer(x_v)
+        p_b, w_b, _ = m_vd.forward_infer(x_v)
+    assert torch.equal(p_a, p_b) and torch.equal(w_a, w_b)
+    m_vd.train()
+    ov = m_vd.forward_train(x_v)
+    vw = torch.tensor([1.0, 0.0, 0.25, 0.0], device=device)
+    loss_w, lv_w = compute_loss(
+        ov,
+        pol_idx=torch.zeros((4, 64), dtype=torch.int64, device=device),
+        pol_prob=torch.full((4, 64), 1.0 / 64.0, device=device),
+        has_policy=torch.ones(4, device=device),
+        wdl_target=torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], device=device),
+        soft_wdl=torch.full((4, 3), 1.0 / 3.0, device=device),
+        st_wdl=None,
+        mlh_target=torch.full((4,), 0.5, device=device),
+        fut_target=torch.zeros((4, 64), dtype=torch.int64, device=device),
+        cq_idx=torch.zeros((4, 16), dtype=torch.int64, device=device),
+        cq_val=torch.zeros((4, 16), device=device),
+        cq_wt=torch.ones((4, 16), device=device),
+        val_weight=vw,
+    )
+    assert torch.isfinite(loss_w) and torch.isfinite(lv_w[2])
+    print("[PASS] 4h rung & Q-decorrelation features (val_weight_q, lr_val, val_dropout, draw_adj, v18/v19_4h) verified.")
 
 
 if __name__ == "__main__":

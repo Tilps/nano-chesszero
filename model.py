@@ -392,11 +392,13 @@ class HybridConvAttnNet(nn.Module):
         use_opp3_aux: bool = False,
         use_st4_val: bool = False,
         use_st20_val: bool = False,
+        val_dropout: float = 0.0,
     ):
         super().__init__()
         self.in_c = in_c
         self.c = c
         self.c_conv = c_conv if c_conv > 0 else c
+        self.val_dropout = float(val_dropout)
         self.use_tac_aux = use_tac_aux
         self.use_opp_aux = use_opp_aux
         self.use_err_head = use_err_head
@@ -632,6 +634,8 @@ class HybridConvAttnNet(nn.Module):
         t = self._trunk(x)
         pol = self.policy_head(t)
         v = self._value_trunk(t)
+        if self.val_dropout > 0.0:
+            v = F.dropout(v, p=self.val_dropout, training=self.training)
         wdl_logits = self.wdl_head(v)
         mlh = self.mlh_head(v).squeeze(-1)
         q_aux_logits = self.q_aux_head(v)
@@ -758,7 +762,8 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
                 x0_skips: bool = False, val_res: bool = False, relu2_ffn: bool = False, pol_softcap: float = 0.0,
                 unrect_conv: bool = False, use_opt_pol_aux: bool = False,
                 use_pv2_aux: bool = False, use_opp3_aux: bool = False,
-                use_st4_val: bool = False, use_st20_val: bool = False) -> nn.Module:
+                use_st4_val: bool = False, use_st20_val: bool = False,
+                val_dropout: float = 0.0) -> nn.Module:
     kw = dict(in_c=in_c, use_tac_aux=use_tac_aux, use_opp_aux=use_opp_aux,
               use_err_head=use_err_head, use_st_val=use_st_val,
               use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
@@ -767,7 +772,8 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
               x0_skips=x0_skips, val_res=val_res, relu2_ffn=relu2_ffn, pol_softcap=pol_softcap,
               unrect_conv=unrect_conv, use_opt_pol_aux=use_opt_pol_aux,
               use_pv2_aux=use_pv2_aux, use_opp3_aux=use_opp3_aux,
-              use_st4_val=use_st4_val, use_st20_val=use_st20_val)
+              use_st4_val=use_st4_val, use_st20_val=use_st20_val,
+              val_dropout=val_dropout)
     kw_v2 = dict(in_c=in_c, use_tac_aux=use_tac_aux, use_opp_aux=use_opp_aux,
                  use_err_head=use_err_head, use_st_val=use_st_val,
                  use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,

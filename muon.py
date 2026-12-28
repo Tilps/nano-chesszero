@@ -52,6 +52,7 @@ class MuonAdamW:
         model: torch.nn.Module,
         lr_muon: float = 0.015,
         lr_adam: float = 1.5e-3,
+        lr_val: float = 0.0,
         momentum: float = 0.95,
         weight_decay: float = 1e-4,
         weight_decay_muon: float | None = None,
@@ -68,6 +69,7 @@ class MuonAdamW:
         muon_params: List[torch.nn.Parameter] = []
         adam_decay: List[torch.nn.Parameter] = []
         adam_val_decay: List[torch.nn.Parameter] = []
+        adam_val_nodecay: List[torch.nn.Parameter] = []
         adam_rel_bias_decay: List[torch.nn.Parameter] = []
         adam_nodecay: List[torch.nn.Parameter] = []
 
@@ -79,21 +81,26 @@ class MuonAdamW:
             if not p.requires_grad:
                 continue
             is_head_or_embed = any(k in name for k in head_keys)
+            is_val_mod = ("val_proj" in name or "val_fc" in name or "wdl_head" in name)
             if (p.ndim == 2 or p.ndim == 4) and not is_head_or_embed and min(p.shape[0], p.numel() // p.shape[0]) >= 16:
                 muon_params.append(p)
             elif weight_decay_rel_bias > 0.0 and "rel_bias" in name:
                 adam_rel_bias_decay.append(p)
             elif p.ndim >= 2 and "norm" not in name and "bias" not in name:
-                if weight_decay_val > 0.0 and ("val_proj" in name or "val_fc" in name):
+                if (weight_decay_val > 0.0 or lr_val > 0.0) and is_val_mod:
                     adam_val_decay.append(p)
                 else:
                     adam_decay.append(p)
             else:
-                adam_nodecay.append(p)
+                if lr_val > 0.0 and is_val_mod:
+                    adam_val_nodecay.append(p)
+                else:
+                    adam_nodecay.append(p)
 
         self.muon_params = muon_params
         self.lr_muon_base = lr_muon
         self.lr_adam_base = lr_adam
+        self.lr_val_base = lr_val if lr_val > 0.0 else lr_adam
         self.lr_scale = 1.0
         self.momentum = momentum
         self.weight_decay = weight_decay
@@ -132,13 +139,16 @@ class MuonAdamW:
         )
 
         adam_groups = [
-            {"params": adam_decay, "weight_decay": weight_decay},
-            {"params": adam_nodecay, "weight_decay": 0.0},
+            {"params": adam_decay, "weight_decay": weight_decay, "lr": lr_adam, "base_lr": lr_adam},
+            {"params": adam_nodecay, "weight_decay": 0.0, "lr": lr_adam, "base_lr": lr_adam},
         ]
         if adam_val_decay:
-            adam_groups.append({"params": adam_val_decay, "weight_decay": weight_decay_val})
+            v_wd = weight_decay_val if weight_decay_val > 0.0 else weight_decay
+            adam_groups.append({"params": adam_val_decay, "weight_decay": v_wd, "lr": self.lr_val_base, "base_lr": self.lr_val_base})
+        if adam_val_nodecay:
+            adam_groups.append({"params": adam_val_nodecay, "weight_decay": 0.0, "lr": self.lr_val_base, "base_lr": self.lr_val_base})
         if adam_rel_bias_decay:
-            adam_groups.append({"params": adam_rel_bias_decay, "weight_decay": weight_decay_rel_bias})
+            adam_groups.append({"params": adam_rel_bias_decay, "weight_decay": weight_decay_rel_bias, "lr": lr_adam, "base_lr": lr_adam})
 
         self.adam = torch.optim.AdamW(
             adam_groups,
@@ -151,7 +161,7 @@ class MuonAdamW:
     def set_lr_scale(self, scale: float) -> None:
         self.lr_scale = scale
         for pg in self.adam.param_groups:
-            pg["lr"] = self.lr_adam_base * scale
+            pg["lr"] = pg.get("base_lr", self.lr_adam_base) * scale
 
     def set_momentum(self, mom: float) -> None:
         self.momentum = float(mom)

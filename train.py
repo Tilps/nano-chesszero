@@ -142,7 +142,8 @@ SAMPLE_DTYPE = np.dtype(
         ("opp3_move_flat", np.uint16),
         ("st4_wdl_q", np.uint8, (3,)),
         ("st20_wdl_q", np.uint8, (3,)),
-        ("pad", np.uint8, (2,)),
+        ("val_weight_q", np.uint8),
+        ("pad0", np.uint8),
     ],
     align=True,
 )
@@ -192,6 +193,9 @@ def load_lib() -> ctypes.CDLL:
         ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float
     ]
     lib.sp_set_max_batch.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.sp_set_val_weighting.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int]
+    lib.sp_set_draw_adj.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_int, ctypes.c_int]
+    lib.sp_get_draw_adj_stats.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     return lib
 
 
@@ -209,6 +213,7 @@ class GpuReplayBuffer:
         use_opp3_aux: bool = False,
         use_st4_val: bool = False,
         use_st20_val: bool = False,
+        use_val_weight: bool = False,
         recency_pow: float = 1.0,
     ):
         self.cap = capacity
@@ -221,6 +226,7 @@ class GpuReplayBuffer:
         self.use_opp3_aux = use_opp3_aux
         self.use_st4_val = use_st4_val
         self.use_st20_val = use_st20_val
+        self.use_val_weight = use_val_weight
         self.recency_pow = float(recency_pow)
         self.board = torch.empty((capacity, PACKED_BYTES), dtype=torch.uint8, device="cuda")
         self.pol_idx = torch.empty((capacity, MAX_POLICY_SPARSE), dtype=torch.uint16, device="cuda")
@@ -245,6 +251,7 @@ class GpuReplayBuffer:
         self.opp3_move_flat = torch.empty((capacity,), dtype=torch.uint16, device="cuda") if use_opp3_aux else None
         self.st4_wdl_q = torch.empty((capacity, 3), dtype=torch.uint8, device="cuda") if use_st4_val else None
         self.st20_wdl_q = torch.empty((capacity, 3), dtype=torch.uint8, device="cuda") if use_st20_val else None
+        self.val_weight_q = torch.empty((capacity,), dtype=torch.uint8, device="cuda") if use_val_weight else None
         self._copy_stream = torch.cuda.Stream()
         self._stage_ev = torch.cuda.Event()
         self._stage_pending = False
@@ -293,6 +300,8 @@ class GpuReplayBuffer:
             self.st4_wdl_q[dst_start:end].copy_(_sl("st4_wdl_q"))
         if self.st20_wdl_q is not None:
             self.st20_wdl_q[dst_start:end].copy_(_sl("st20_wdl_q"))
+        if self.val_weight_q is not None:
+            self.val_weight_q[dst_start:end].copy_(_sl("val_weight_q").squeeze(1))
 
     @torch.no_grad()
     def add_pinned(self, raw_u8_pinned: torch.Tensor, n: int) -> None:
@@ -357,6 +366,8 @@ class GpuReplayBuffer:
             self.st4_wdl_q[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["st4_wdl_q"])), non_blocking=True)
         if self.st20_wdl_q is not None:
             self.st20_wdl_q[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["st20_wdl_q"])), non_blocking=True)
+        if self.val_weight_q is not None:
+            self.val_weight_q[dst_start:end].copy_(torch.from_numpy(np.ascontiguousarray(arr["val_weight_q"])), non_blocking=True)
 
     @torch.no_grad()
     def add(self, arr: np.ndarray) -> None:
@@ -417,6 +428,7 @@ class GpuReplayBuffer:
             self.opp3_move_flat.index_select(0, idx).to(torch.int64) if self.opp3_move_flat is not None else None,
             self.st4_wdl_q.index_select(0, idx) if self.st4_wdl_q is not None else None,
             self.st20_wdl_q.index_select(0, idx) if self.st20_wdl_q is not None else None,
+            (self.val_weight_q.index_select(0, idx).float() * (1.0 / 255.0)) if self.val_weight_q is not None else None,
         )
 
 
@@ -1004,6 +1016,7 @@ def compute_loss(
     opp3_target: torch.Tensor | None = None,
     st4_wdl_q: torch.Tensor | None = None,
     st20_wdl_q: torch.Tensor | None = None,
+    val_weight: torch.Tensor | None = None,
     use_aux: bool = True,
     surprise_alpha: float = 0.0,
     wdl_weight: float = 1.5,
@@ -1036,7 +1049,7 @@ def compute_loss(
     pol_denom = pol_w.sum().clamp_min(1.0)
     loss_pol = (ce_per * pol_w).sum() / pol_denom
 
-    # 2. Main WDL cross-entropy
+    # 2. Main WDL cross-entropy (with optional per-ply de-correlation val_weight!)
     log_w = F.log_softmax(out["wdl"].float(), dim=-1)
     wdl_per = -(wdl_target * log_w).sum(dim=-1)
     if surprise_alpha > 0.0:
@@ -1045,7 +1058,10 @@ def compute_loss(
             wkl = (wdl_per.detach() - ent_w).clamp_min(0.0)
             wkl_mean = wkl.mean().clamp_min(1e-4)
             sw_v = (1.0 - surprise_alpha) + surprise_alpha * (wkl / wkl_mean).clamp(0.35, 3.0)
-        loss_wdl = (wdl_per * sw_v).sum() / sw_v.sum().clamp_min(1.0)
+        vw_eff = sw_v if val_weight is None else (sw_v * val_weight)
+        loss_wdl = (wdl_per * vw_eff).sum() / vw_eff.sum().clamp_min(1.0)
+    elif val_weight is not None:
+        loss_wdl = (wdl_per * val_weight).sum() / val_weight.sum().clamp_min(1.0)
     else:
         loss_wdl = wdl_per.mean()
 
@@ -1238,6 +1254,16 @@ def main():
     ap.add_argument("--sp-resign-thresh", type=float, default=0.95, help="Resign |Q| threshold when enabled")
     ap.add_argument("--sp-resign-disable-p", type=float, default=0.20, help="Fraction of games with resign disabled for calibration")
     ap.add_argument("--q-blend", type=float, default=0.38)
+    ap.add_argument("--q-blend-late", type=float, default=0.0, help="If >0, override curriculum q_blend during cooldown (frac>=cd_start)")
+    ap.add_argument("--val-stride", type=int, default=0, help="Strided value-only subsampling K>1 (1/K plies train loss_wdl; 100% train policy/aux)")
+    ap.add_argument("--val-game-norm", type=float, default=0.0, help="Game-length normalized value weight C>0: w=min(1, C/T) on loss_wdl only")
+    ap.add_argument("--val-info-weight", action="store_true", help="Downweight flat/decided plies (0.25x) vs swing/capture plies in loss_wdl only")
+    ap.add_argument("--sp-draw-adj-d", type=float, default=0.0, help="Calibrated self-play draw adj D_prob threshold (0=OFF, e.g. 0.90)")
+    ap.add_argument("--sp-draw-adj-q", type=float, default=0.05, help="Max |Q| for self-play draw adj (default 0.05)")
+    ap.add_argument("--sp-draw-adj-plies", type=int, default=10, help="Consecutive plies for self-play draw adj")
+    ap.add_argument("--sp-draw-adj-min-ply", type=int, default=70, help="Min ply before self-play draw adj triggers")
+    ap.add_argument("--lr-val", type=float, default=0.0, help="Optional decoupled AdamW LR for val_proj/val_fc/wdl_head (0=use --lr-adam)")
+    ap.add_argument("--val-dropout", type=float, default=0.0, help="Optional training-only dropout on val_fc activations (0=OFF, 0% infer cost)")
     ap.add_argument("--pol-weight", type=float, default=1.0, help="Policy loss multiplier")
     ap.add_argument("--wdl-weight", type=float, default=1.5)
     ap.add_argument("--fork-p", type=float, default=0.0, help="Prob of starting a new game forked from a recent sharp self-play position")
@@ -1343,7 +1369,7 @@ def main():
                         pol_softcap=args.pol_softcap, unrect_conv=args.unrect_conv,
                         use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
                         use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux,
-                        use_st20_val=args.st20_val_aux).cuda()
+                        use_st20_val=args.st20_val_aux, val_dropout=args.val_dropout).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
     ema_model = copy.deepcopy(model).eval()
@@ -1420,6 +1446,7 @@ def main():
                 cur_model,
                 lr_muon=args.lr_muon * lr_mult,
                 lr_adam=args.lr_adam * lr_mult,
+                lr_val=args.lr_val * lr_mult,
                 weight_decay=args.wd_adam,
                 weight_decay_muon=args.wd_muon,
                 weight_decay_val=args.val_wd,
@@ -1512,7 +1539,15 @@ def main():
     B_graph = min(G_bank, args.sp_infer_batch) if args.sp_infer_batch > 0 else G_bank
     engs = []
     init_frac = min(1.0, max(0.0, args.resume_start_frac))
-    cur_stage = get_curriculum_stage(init_frac, args)
+    cd_start_init = args.cd_start if args.cd_start > 0.0 else (0.78 if args.schedule == "v6" else 0.75)
+    def _stage_with_overrides(f: float):
+        st_t = get_curriculum_stage(f, args)
+        if args.q_blend_late > 0.0 and f >= cd_start_init:
+            st_l = list(st_t)
+            st_l[6] = float(args.q_blend_late)
+            return tuple(st_l)
+        return st_t
+    cur_stage = _stage_with_overrides(init_frac)
     for b_idx in range(2):
         sp_cfg = SelfPlayConfig(
             mode=args.mode,
@@ -1557,6 +1592,10 @@ def main():
         e = lib.sp_create(G_bank, ctypes.byref(sp_cfg))
         if args.sp_infer_batch > 0:
             lib.sp_set_max_batch(e, B_graph)
+        if args.val_stride > 1 or args.val_game_norm > 0.0 or args.val_info_weight:
+            lib.sp_set_val_weighting(e, args.val_stride, args.val_game_norm, 1 if args.val_info_weight else 0)
+        if args.sp_draw_adj_d > 0.0:
+            lib.sp_set_draw_adj(e, args.sp_draw_adj_d, args.sp_draw_adj_q, args.sp_draw_adj_plies, args.sp_draw_adj_min_ply)
         if args.fens and Path(args.fens).exists():
             counts = (ctypes.c_int * 3)()
             lib.sp_load_fens(e, args.fens.encode(), counts)
@@ -1606,6 +1645,7 @@ def main():
         use_opp3_aux=args.opp3_aux,
         use_st4_val=args.st4_val_aux,
         use_st20_val=args.st20_val_aux,
+        use_val_weight=(args.val_stride > 1 or args.val_game_norm > 0.0 or args.val_info_weight),
         recency_pow=args.replay_recency_pow,
     )
     loss_compiled = torch.compile(compute_loss)
@@ -1749,7 +1789,7 @@ def main():
                 break
             frac = min(1.0, init_frac + (1.0 - init_frac) * (elapsed / args.duration))
 
-            new_stage = get_curriculum_stage(frac, args)
+            new_stage = _stage_with_overrides(frac)
             if new_stage != cur_stage:
                 cur_stage = new_stage
                 for e in engs:
@@ -1782,6 +1822,7 @@ def main():
                     x0_skips=args.x0_skips, val_res=args.val_res, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
                     unrect_conv=args.unrect_conv, use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
                     use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux, use_st20_val=args.st20_val_aux,
+                    val_dropout=args.val_dropout,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -1916,7 +1957,7 @@ def main():
                     (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                      mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t,
                      fut2_t, has_fut2_t, tac2_raw, has_pv2, pv2_t,
-                     has_opp3, opp3_t, st4_q_t, st20_q_t) = replay.sample_tensors(args.batch_size)
+                     has_opp3, opp3_t, st4_q_t, st20_q_t, val_w_t) = replay.sample_tensors(args.batch_size)
                     x_in = unpacker(b_raw, dtype=torch.bfloat16)
                     if is_nhwc:
                         x_in = x_in.to(memory_format=torch.channels_last)
@@ -1934,6 +1975,7 @@ def main():
                         has_pv2=has_pv2, pv2_target=pv2_t,
                         has_opp3=has_opp3, opp3_target=opp3_t,
                         st4_wdl_q=st4_q_t, st20_wdl_q=st20_q_t,
+                        val_weight=val_w_t,
                         use_aux=(not args.no_aux),
                         surprise_alpha=args.surprise_weight,
                         wdl_weight=args.wdl_weight,
@@ -2161,9 +2203,18 @@ def main():
                 print(f"[WARN] export_to_lc0_pbgz skipped: {ex}", flush=True)
         (run_dir / "metrics.json").write_text(json.dumps(metrics_log, indent=2))
         total_el = time.perf_counter() - t_start
+        dadj_str = ""
+        if args.sp_draw_adj_d > 0.0:
+            da = (ctypes.c_uint64 * 3)()
+            tot_da, tot_ct, tot_cf = 0, 0, 0
+            for e in engs:
+                lib.sp_get_draw_adj_stats(e, da)
+                tot_da += da[0]; tot_ct += da[1]; tot_cf += da[2]
+            fd_pct = (100.0 * tot_cf / tot_ct) if tot_ct > 0 else -1.0
+            dadj_str = f" | draw_adj={tot_da:,d} (cal_trig={tot_ct}, false={fd_pct:.1f}%)"
         print(
             f"[DONE] total_wall={total_el:.2f}s | steps={grad_steps} | games={st.total_games:,d} "
-            f"| moves={st.total_moves:,d} | evals={st.total_evals:,d} ({st.total_evals/total_el:,.0f}/s) "
+            f"| moves={st.total_moves:,d} | evals={st.total_evals:,d} ({st.total_evals/total_el:,.0f}/s){dadj_str} "
             f"| saved {run_dir/'final.pt'}",
             flush=True,
         )

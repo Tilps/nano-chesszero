@@ -146,7 +146,8 @@ struct alignas(8) TrainSample {
   uint16_t opp3_move_flat;                // 0..4095 (fr_pov*64 + to_pov) of opponent's reply at ply t+3 in ply t's STM POV
   uint8_t  st4_wdl_q[3];                  // quantized [0..255] +4-ply tactical WDL in ply t's STM POV
   uint8_t  st20_wdl_q[3];                 // quantized [0..255] +20-ply strategic WDL in ply t's STM POV
-  uint8_t  pad[2];
+  uint8_t  val_weight_q;                  // quantized [0..255] per-ply value loss weight (255=1.0, 0=masked)
+  uint8_t  pad0;
 };
 static_assert(sizeof(TrainSample) == 1120, "TrainSample size must be 1120 bytes");
 static_assert(offsetof(TrainSample, pv2_move_flat) == offsetof(TrainSample, has_fut2) + 2, "TrainSample pv2_move_flat alignment");
@@ -375,6 +376,8 @@ struct GameSlot {
   int resign_streak = 0;
   int resign_side = 0; // +1 white winning, -1 black winning
   int cal_resign_side = 0; // first side triggering resign threshold on disable_resign calibration games
+  int draw_adj_streak = 0;
+  bool cal_draw_trig = false;
   bool disable_resign = false;
   bool is_forked = false;
   bool is_alt_fork = false;
@@ -569,6 +572,18 @@ struct Engine {
   int max_batch = 0;
   int select_cursor = 0;
 
+  // Opt-in per-game value-overfitting de-correlation & calibrated draw adjudication (default OFF)
+  int val_stride = 0;
+  float val_game_norm_c = 0.0f;
+  int val_info_weight = 0;
+  float draw_adj_d = 0.0f;
+  float draw_adj_q = 0.05f;
+  int draw_adj_plies = 10;
+  int draw_adj_min_ply = 70;
+  struct DrawAdjCounters { uint64_t adj_games = 0, cal_trig = 0, cal_false = 0; };
+  std::vector<DrawAdjCounters> thread_draw_adj;
+  DrawAdjCounters draw_adj_stats{};
+
   // Stats
   SelfPlayStats stats{};
 
@@ -586,6 +601,7 @@ struct Engine {
     thread_alt.resize(nt);
     needs_buf.resize(num_games, 0);
     thread_stats_buf.resize(nt);
+    thread_draw_adj.resize(nt);
     sample_queue.resize_zero(sample_cap);
     saved_pool.resize_zero(SAVED_CAP);
     alt_pool.resize_zero(ALT_CAP);
@@ -608,6 +624,19 @@ struct Engine {
   void set_max_batch(int max_b) {
     max_batch = (max_b > 0) ? max_b : 0;
     select_cursor = 0;
+  }
+
+  void set_val_weighting(int stride, float game_norm_c, int info_w) {
+    val_stride = std::max(0, stride);
+    val_game_norm_c = std::max(0.0f, game_norm_c);
+    val_info_weight = info_w ? 1 : 0;
+  }
+
+  void set_draw_adj(float d_thresh, float q_thresh, int plies, int min_ply) {
+    draw_adj_d = std::clamp(d_thresh, 0.0f, 1.0f);
+    draw_adj_q = std::clamp(q_thresh, 0.0f, 1.0f);
+    draw_adj_plies = std::max(1, plies);
+    draw_adj_min_ply = std::max(0, min_ply);
   }
 
   void load_fens(const char* path) {
@@ -649,6 +678,8 @@ struct Engine {
     g.is_forked = false;
     g.is_alt_fork = false;
     g.cal_resign_side = 0;
+    g.draw_adj_streak = 0;
+    g.cal_draw_trig = false;
     if (g.want_reeval && saved_size >= 2048) {
       const SavedPos& sp = saved_pool[g.rng.next() % saved_size];
       g.in_reeval = true;
@@ -1423,6 +1454,8 @@ struct Engine {
       std::memcpy(smp.st20_wdl_q, g.reeval_src.st20_wdl_q, 3);
       smp.opp_move_flat = g.reeval_src.opp_move_flat;
       smp.has_opp_move = g.reeval_src.has_opp_move;
+      smp.val_weight_q = 255;
+      smp.pad0 = 0;
 
       struct QEnt { uint16_t idx; float q; uint32_t n; };
       QEnt qe[MAX_LEGAL];
@@ -1619,6 +1652,23 @@ struct Engine {
         g.resign_side = 0;
         g.resign_streak = 0;
       }
+      // Optional calibrated self-play draw adjudication (uses disable_resign slice to log false-draw rate!)
+      if (!game_over && draw_adj_d > 0.0f && (int)g.traj.size() >= draw_adj_min_ply) {
+        if (rec.soft_wdl[1] >= draw_adj_d && std::fabs(soft_wl) <= draw_adj_q) {
+          ++g.draw_adj_streak;
+          if (g.draw_adj_streak >= draw_adj_plies) {
+            if (!g.disable_resign) {
+              game_over = true;
+              result_white = 0;
+              ++thread_draw_adj[tid].adj_games;
+            } else if (!g.cal_draw_trig) {
+              g.cal_draw_trig = true;
+            }
+          }
+        } else {
+          g.draw_adj_streak = 0;
+        }
+      }
     }
 
     if (game_over) {
@@ -1640,6 +1690,14 @@ struct Engine {
         ++loc.resign_cal_trig;
         if (result_white != g.cal_resign_side) ++loc.resign_cal_false;
       }
+      if (g.disable_resign && g.cal_draw_trig) {
+        ++thread_draw_adj[tid].cal_trig;
+        if (result_white != 0) ++thread_draw_adj[tid].cal_false;
+      }
+
+      // Per-game value de-correlation parameters (val_stride random phase offset + length norm)
+      int stride_off = (val_stride > 1) ? (int)(g.rng.next() % (uint64_t)val_stride) : 0;
+      float game_norm_w = (val_game_norm_c > 0.0f && T > 0) ? std::min(1.0f, val_game_norm_c / (float)T) : 1.0f;
 
       // Running z_wdl from White's POV first, converted to ply t's STM POV
       // Better: maintain cur_wdl in ply t's STM POV directly!
@@ -1793,6 +1851,26 @@ struct Engine {
           smp.opp_move_flat = 0;
           smp.has_opp_move = 0;
         }
+        // Compute opt-in per-ply value loss weight (255 = 1.0f default -> bit-identical legacy)
+        float vw = game_norm_w;
+        if (val_stride > 1 && ((t % val_stride) != stride_off)) {
+          vw = 0.0f;
+        } else if (val_info_weight && vw > 0.0f) {
+          float q_t = pr.soft_wdl[0] - pr.soft_wdl[2];
+          bool is_transition = (t == 0);
+          if (!is_transition) {
+            if (pr.raw_board.piece_count() != g.traj[t - 1].raw_board.piece_count()) is_transition = true;
+          }
+          if (!is_transition && t >= 2) {
+            float q_prev2 = g.traj[t - 2].soft_wdl[0] - g.traj[t - 2].soft_wdl[2];
+            if (std::fabs(q_t - q_prev2) >= 0.04f) is_transition = true;
+          }
+          if (!is_transition && (std::fabs(q_t) > 0.85f || std::fabs(q_t) < 0.08f)) {
+            vw *= 0.25f;
+          }
+        }
+        smp.val_weight_q = (uint8_t)std::lround(std::clamp(vw, 0.0f, 1.0f) * 255.0f);
+        smp.pad0 = 0;
         out_vec.push_back(smp);
 
         // Capture up to 4 sharp / high-surprise real middlegame-endgame positions per game into saved_pool
@@ -2015,6 +2093,10 @@ struct Engine {
 
     // Drain thread-local samples and stats
     for (int t = 0; t < nt; ++t) {
+      draw_adj_stats.adj_games += thread_draw_adj[t].adj_games;
+      draw_adj_stats.cal_trig += thread_draw_adj[t].cal_trig;
+      draw_adj_stats.cal_false += thread_draw_adj[t].cal_false;
+      thread_draw_adj[t] = DrawAdjCounters{};
       const SelfPlayStats& ts = thread_stats_buf[t];
       stats.total_moves += ts.total_moves;
       stats.full_moves  += ts.full_moves;
@@ -2155,6 +2237,21 @@ void sp_set_reeval(void* h, float fork_p, float reeval_frac, int reeval_sims, fl
 
 void sp_set_max_batch(void* h, int max_b) {
   static_cast<Engine*>(h)->set_max_batch(max_b);
+}
+
+void sp_set_val_weighting(void* h, int stride, float game_norm_c, int info_w) {
+  static_cast<Engine*>(h)->set_val_weighting(stride, game_norm_c, info_w);
+}
+
+void sp_set_draw_adj(void* h, float d_thresh, float q_thresh, int plies, int min_ply) {
+  static_cast<Engine*>(h)->set_draw_adj(d_thresh, q_thresh, plies, min_ply);
+}
+
+void sp_get_draw_adj_stats(void* h, uint64_t* out3) {
+  const auto& d = static_cast<Engine*>(h)->draw_adj_stats;
+  out3[0] = d.adj_games;
+  out3[1] = d.cal_trig;
+  out3[2] = d.cal_false;
 }
 
 } // extern "C"
