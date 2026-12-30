@@ -363,6 +363,10 @@ class NativeUciRunner:
             use_opp3 = bool(args.get("opp3_aux", False)) or any("opp3_q" in k for k in state.keys())
             use_st4 = bool(args.get("st4_val_aux", False)) or any("st4_val_head" in k for k in state.keys())
             use_st20 = bool(args.get("st20_val_aux", False)) or any("st20_val_head" in k for k in state.keys())
+            shared_smol_d = int(ckpt.get("shared_smol_d", args.get("shared_smol_d", 0)))
+            if shared_smol_d == 0 and "smol_w.weight" in state:
+                shared_smol_d = int(state["smol_w.weight"].shape[1])
+            use_vglob = bool(ckpt.get("val_glob", args.get("val_glob", False))) or ("val_glob_fc.weight" in state)
             core = build_model(
                 arch, in_c=in_c, use_tac_aux=use_tac, use_opp_aux=use_opp,
                 use_err_head=use_err, use_st_val=use_st, use_fut2_aux=use_fut2, use_tac2_aux=use_tac2,
@@ -370,6 +374,7 @@ class NativeUciRunner:
                 x0_skips=use_x0, val_res=use_val_res, relu2_ffn=use_relu2, pol_softcap=pol_softcap,
                 unrect_conv=use_unrect, use_opt_pol_aux=use_opt_pol, use_pv2_aux=use_pv2,
                 use_opp3_aux=use_opp3, use_st4_val=use_st4, use_st20_val=use_st20,
+                shared_smol_d=shared_smol_d, val_glob=use_vglob,
             ).cuda()
             core.load_state_dict(state)
         infer_dtype = torch.float16 if (self.fp16 and not self.fp8) else torch.bfloat16

@@ -73,7 +73,7 @@ class MuonAdamW:
         adam_rel_bias_decay: List[torch.nn.Parameter] = []
         adam_nodecay: List[torch.nn.Parameter] = []
 
-        head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "opt_pol_", "pv2_", "opp3_", "val_proj", "policy_head", "tac_head")
+        head_keys = ("stem", "embed", "pos_emb", "rel_bias", "smol_", "se1", "se2", "head", "wdl", "mlh", "fut", "cq_", "opp_", "opt_pol_", "pv2_", "opp3_", "val_proj", "val_glob", "policy_head", "tac_head")
         if not val_fc_muon:
             head_keys = head_keys + ("val_fc",)
 
@@ -81,7 +81,7 @@ class MuonAdamW:
             if not p.requires_grad:
                 continue
             is_head_or_embed = any(k in name for k in head_keys)
-            is_val_mod = ("val_proj" in name or "val_fc" in name or "wdl_head" in name)
+            is_val_mod = ("val_proj" in name or "val_fc" in name or "val_glob" in name or "wdl_head" in name)
             if (p.ndim == 2 or p.ndim == 4) and not is_head_or_embed and min(p.shape[0], p.numel() // p.shape[0]) >= 16:
                 muon_params.append(p)
             elif weight_decay_rel_bias > 0.0 and "rel_bias" in name:

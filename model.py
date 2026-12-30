@@ -219,13 +219,14 @@ class ConvNeXtSEResBlock(nn.Module):
 
 
 class ChessAttnBlock(nn.Module):
-    """Global 64-square attention with learned relative geometry bias, optional factored Smolgen, QK-Norm, SwiGLU/ReLU²."""
+    """Global 64-square attention with learned relative geometry bias, optional factored/shared Smolgen, QK-Norm, SwiGLU/ReLU²."""
     def __init__(self, d: int, heads: int, ffn: int, zero_init: bool = True, smol_r: int = 0,
-                 relu2_ffn: bool = False):
+                 relu2_ffn: bool = False, shared_smol_d: int = 0):
         super().__init__()
         self.heads = heads
         self.hd = d // heads
         self.smol_r = smol_r
+        self.shared_smol_d = int(shared_smol_d)
         self.relu2_ffn = relu2_ffn
         self.norm1 = RMSNorm(d)
         self.qkv = nn.Linear(d, 3 * d, bias=False)
@@ -242,6 +243,13 @@ class ChessAttnBlock(nn.Module):
             self.smol_v = nn.Linear(128, heads * 64 * smol_r, bias=False)
             nn.init.normal_(self.smol_u.weight, 0.0, 0.02)
             nn.init.zeros_(self.smol_v.weight)
+        elif self.shared_smol_d > 0:
+            # Lc0 BT4-style ultra-lean shared-weight-gen Smolgen: zero-init smol_p for exact function-preserving grafting!
+            self.smol_c = nn.Linear(d, 8, bias=False)
+            self.smol_fc1 = nn.Linear(64 * 8, 96)
+            self.smol_norm = RMSNorm(96)
+            self.smol_p = nn.Linear(96, heads * self.shared_smol_d, bias=False)
+            nn.init.zeros_(self.smol_p.weight)
 
         self.norm2 = RMSNorm(d)
         if relu2_ffn:
@@ -264,6 +272,7 @@ class ChessAttnBlock(nn.Module):
         v0: torch.Tensor | None = None,
         val_res_lambda: torch.Tensor | None = None,
         return_v: bool = False,
+        shared_smol_w: nn.Linear | None = None,
     ):
         B = x.shape[0]
         h = self.norm1(x)
@@ -282,6 +291,10 @@ class ChessAttnBlock(nn.Module):
             u_s = self.smol_u(s).view(B, self.heads, 64, self.smol_r)
             v_s = self.smol_v(s).view(B, self.heads, 64, self.smol_r)
             bias = bias + torch.matmul(u_s, v_s.transpose(-1, -2)) * (self.smol_r ** -0.5)
+        elif self.shared_smol_d > 0 and shared_smol_w is not None:
+            sg = F.silu(self.smol_norm(self.smol_fc1(self.smol_c(h).reshape(B, -1))))
+            sw = self.smol_p(sg).view(B, self.heads, self.shared_smol_d)
+            bias = bias + shared_smol_w(sw).view(B, self.heads, 64, 64)
         out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)
         x = x + self.o_proj(out.transpose(1, 2).reshape(B, 64, -1))
 
@@ -393,12 +406,16 @@ class HybridConvAttnNet(nn.Module):
         use_st4_val: bool = False,
         use_st20_val: bool = False,
         val_dropout: float = 0.0,
+        shared_smol_d: int = 0,
+        val_glob: bool = False,
     ):
         super().__init__()
         self.in_c = in_c
         self.c = c
         self.c_conv = c_conv if c_conv > 0 else c
         self.val_dropout = float(val_dropout)
+        self.shared_smol_d = int(shared_smol_d)
+        self.val_glob = bool(val_glob)
         self.use_tac_aux = use_tac_aux
         self.use_opp_aux = use_opp_aux
         self.use_err_head = use_err_head
@@ -443,7 +460,15 @@ class HybridConvAttnNet(nn.Module):
             ])
         self.conv_to_attn = nn.Linear(self.c_conv, self.c, bias=False) if self.c_conv != self.c else None
         self.pos_emb = nn.Parameter(torch.randn(1, 64, c) * 0.02)
-        self.attns = nn.ModuleList([ChessAttnBlock(c, heads, ffn, smol_r=smol_r, relu2_ffn=relu2_ffn) for _ in range(n_attn)])
+        self.attns = nn.ModuleList([
+            ChessAttnBlock(c, heads, ffn, smol_r=smol_r, relu2_ffn=relu2_ffn, shared_smol_d=self.shared_smol_d)
+            for _ in range(n_attn)
+        ])
+        if self.shared_smol_d > 0:
+            self.smol_w = nn.Linear(self.shared_smol_d, 64 * 64, bias=False)
+            nn.init.normal_(self.smol_w.weight, 0.0, 0.02)
+        else:
+            self.smol_w = None
         if x0_skips:
             if n_conv > 0:
                 self.conv_alpha = nn.Parameter(torch.ones(n_conv))
@@ -468,6 +493,9 @@ class HybridConvAttnNet(nn.Module):
         else:
             self.val_proj = nn.Linear(c, val_proj_d)
             self.val_fc = nn.Linear(64 * val_proj_d, val_fc_d)
+            if self.val_glob:
+                self.val_glob_fc = nn.Linear(2 * c, val_fc_d, bias=False)
+                nn.init.zeros_(self.val_glob_fc.weight)
         self.wdl_head = nn.Linear(val_fc_d, 3)
         self.mlh_head = nn.Linear(val_fc_d, 1)
         if use_err_head:
@@ -563,17 +591,22 @@ class HybridConvAttnNet(nn.Module):
             v0 = None
             for i, ab in enumerate(self.attns):
                 if i == 0:
-                    t, v0 = ab(t, return_v=True)
+                    t, v0 = ab(t, return_v=True, shared_smol_w=self.smol_w)
                 else:
-                    t = ab(t, v0=v0, val_res_lambda=self.val_res_lambda[i - 1])
+                    t = ab(t, v0=v0, val_res_lambda=self.val_res_lambda[i - 1], shared_smol_w=self.smol_w)
         else:
             for ab in self.attns:
-                t = ab(t)
+                t = ab(t, shared_smol_w=self.smol_w)
         return self.norm_f(t)
 
     def _value_trunk(self, t: torch.Tensor) -> torch.Tensor:
         if not self.attn_val_head:
-            return F.silu(self.val_fc(F.silu(self.val_proj(t)).flatten(1)))
+            h_v = self.val_fc(F.silu(self.val_proj(t)).flatten(1))
+            if self.val_glob:
+                g_mean = t.mean(dim=1)
+                g_rms = torch.sqrt(t.pow(2).mean(dim=1) + 1e-4)
+                h_v = h_v + self.val_glob_fc(torch.cat([g_mean, g_rms], dim=1))
+            return F.silu(h_v)
         # 1. K=4 learned-query dot-product attention pooling over the 64 normalized square tokens
         scores = F.linear(t, self.val_proj_queries) * (self.c ** -0.5)  # [B, 64, K]
         attn_w = F.softmax(scores, dim=1)                               # [B, 64, K]
@@ -763,7 +796,7 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
                 unrect_conv: bool = False, use_opt_pol_aux: bool = False,
                 use_pv2_aux: bool = False, use_opp3_aux: bool = False,
                 use_st4_val: bool = False, use_st20_val: bool = False,
-                val_dropout: float = 0.0) -> nn.Module:
+                val_dropout: float = 0.0, shared_smol_d: int = 0, val_glob: bool = False) -> nn.Module:
     kw = dict(in_c=in_c, use_tac_aux=use_tac_aux, use_opp_aux=use_opp_aux,
               use_err_head=use_err_head, use_st_val=use_st_val,
               use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,
@@ -773,7 +806,7 @@ def build_model(arch: str = "hybrid_6c2a_128", in_c: int = 34, use_tac_aux: bool
               unrect_conv=unrect_conv, use_opt_pol_aux=use_opt_pol_aux,
               use_pv2_aux=use_pv2_aux, use_opp3_aux=use_opp3_aux,
               use_st4_val=use_st4_val, use_st20_val=use_st20_val,
-              val_dropout=val_dropout)
+              val_dropout=val_dropout, shared_smol_d=shared_smol_d, val_glob=val_glob)
     kw_v2 = dict(in_c=in_c, use_tac_aux=use_tac_aux, use_opp_aux=use_opp_aux,
                  use_err_head=use_err_head, use_st_val=use_st_val,
                  use_fut2_aux=use_fut2_aux, use_tac2_aux=use_tac2_aux,

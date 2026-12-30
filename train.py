@@ -779,6 +779,26 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 192, 192, args.p_full, 4, args.td_lambda)
 
+    if args.schedule == "v18_4h_n256":
+        # Exact v18_4h high-volume foundation (0.00->0.72: N=16->96) + ultra-deep N=192->256 cooldown polish
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.02:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.06:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.18:
+            return (0.04, 0.00, 0.74, 0.22, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.36:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.56:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+        elif frac < 0.88:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 192, 192, args.p_full, 5, args.td_lambda)
+        else:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 256, 256, args.p_full, 4, args.td_lambda)
+
     if args.schedule == "v18_4h_n192":
         # Exact v18_4h high-volume foundation (0.00->0.72: N=16->96, ~116k steps) + deeper N=160->192 cooldown polish
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -1298,8 +1318,12 @@ def main():
     ap.add_argument("--sp-draw-adj-q", type=float, default=0.05, help="Max |Q| for self-play draw adj (default 0.05)")
     ap.add_argument("--sp-draw-adj-plies", type=int, default=10, help="Consecutive plies for self-play draw adj")
     ap.add_argument("--sp-draw-adj-min-ply", type=int, default=70, help="Min ply before self-play draw adj triggers")
+    ap.add_argument("--sp-draw-adj-frac", type=float, default=0.0, help="Wall-time frac to activate --sp-draw-adj-d (0.0=from start, e.g. 0.72=cooldown-only)")
     ap.add_argument("--lr-val", type=float, default=0.0, help="Optional decoupled AdamW LR for val_proj/val_fc/wdl_head (0=use --lr-adam)")
     ap.add_argument("--val-dropout", type=float, default=0.0, help="Optional training-only dropout on val_fc activations (0=OFF, 0% infer cost)")
+    ap.add_argument("--val-dropout-cd", type=float, default=-1.0, help="Optional cooldown val_dropout override at frac>=cd_start (-1=keep --val-dropout; 0.0=sharpen Q in cooldown)")
+    ap.add_argument("--shared-smol-d", type=int, default=0, help="Lc0 BT4-style ultra-lean shared-weight-gen Smolgen bottleneck dim (0=OFF, e.g. 32)")
+    ap.add_argument("--val-glob", action="store_true", help="Add global [mean,rms] residual branch to value head (default OFF, zero-init)")
     ap.add_argument("--pol-weight", type=float, default=1.0, help="Policy loss multiplier")
     ap.add_argument("--wdl-weight", type=float, default=1.5)
     ap.add_argument("--fork-p", type=float, default=0.0, help="Prob of starting a new game forked from a recent sharp self-play position")
@@ -1340,7 +1364,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_1h", "v18_1h", "v17_2h", "v18_2h", "v18_4h", "v18_4h_n192", "v19_4h", "v19_4h_n192", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_1h", "v18_1h", "v17_2h", "v18_2h", "v18_4h", "v18_4h_n192", "v18_4h_n256", "v19_4h", "v19_4h_n192", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
@@ -1394,6 +1418,14 @@ def main():
         if ckpt_unrect and not args.unrect_conv:
             print("[RESUME] Adopting checkpoint unrect_conv=True", flush=True)
             args.unrect_conv = True
+        ckpt_smol_d = int(resume_ckpt.get("shared_smol_d", ckpt_args.get("shared_smol_d", 0)))
+        if ckpt_smol_d > 0 and args.shared_smol_d == 0:
+            print(f"[RESUME] Adopting checkpoint shared_smol_d={ckpt_smol_d}", flush=True)
+            args.shared_smol_d = ckpt_smol_d
+        ckpt_vglob = bool(resume_ckpt.get("val_glob", ckpt_args.get("val_glob", False)))
+        if ckpt_vglob and not args.val_glob:
+            print("[RESUME] Adopting checkpoint val_glob=True", flush=True)
+            args.val_glob = True
     (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
 
     is_nhwc = args.arch.startswith("hybrid")
@@ -1405,7 +1437,8 @@ def main():
                         pol_softcap=args.pol_softcap, unrect_conv=args.unrect_conv,
                         use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
                         use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux,
-                        use_st20_val=args.st20_val_aux, val_dropout=args.val_dropout).cuda()
+                        use_st20_val=args.st20_val_aux, val_dropout=args.val_dropout,
+                        shared_smol_d=args.shared_smol_d, val_glob=args.val_glob).cuda()
     if is_nhwc:
         model = model.to(memory_format=torch.channels_last)
     ema_model = copy.deepcopy(model).eval()
@@ -1630,7 +1663,7 @@ def main():
             lib.sp_set_max_batch(e, B_graph)
         if args.val_stride > 1 or args.val_game_norm > 0.0 or args.val_info_weight:
             lib.sp_set_val_weighting(e, args.val_stride, args.val_game_norm, 1 if args.val_info_weight else 0)
-        if args.sp_draw_adj_d > 0.0:
+        if args.sp_draw_adj_d > 0.0 and args.sp_draw_adj_frac <= init_frac:
             lib.sp_set_draw_adj(e, args.sp_draw_adj_d, args.sp_draw_adj_q, args.sp_draw_adj_plies, args.sp_draw_adj_min_ply)
         if args.fens and Path(args.fens).exists():
             counts = (ctypes.c_int * 3)()
@@ -1831,6 +1864,19 @@ def main():
                 for e in engs:
                     lib.sp_set_curriculum(e, *cur_stage)
 
+            if args.sp_draw_adj_d > 0.0 and args.sp_draw_adj_frac > init_frac and frac >= args.sp_draw_adj_frac and not getattr(args, "_draw_adj_on", False):
+                args._draw_adj_on = True
+                for e in engs:
+                    lib.sp_set_draw_adj(e, args.sp_draw_adj_d, args.sp_draw_adj_q, args.sp_draw_adj_plies, args.sp_draw_adj_min_ply)
+                print(f"[DRAW-ADJ] Enabled d>={args.sp_draw_adj_d:.2f} |Q|<={args.sp_draw_adj_q:.2f} at frac={frac:.3f} (t={elapsed:.1f}s)", flush=True)
+
+            if args.val_dropout_cd >= 0.0 and frac >= cd_start_init and not getattr(args, "_vdrop_cd_set", False):
+                args._vdrop_cd_set = True
+                if model.val_dropout != args.val_dropout_cd:
+                    old_vd = model.val_dropout
+                    model.val_dropout = float(args.val_dropout_cd)
+                    print(f"[VAL-DROP] Switched val_dropout {old_vd:.2f} -> {model.val_dropout:.2f} at frac={frac:.3f} (t={elapsed:.1f}s)", flush=True)
+
             eff_fork = args.fork_p if (args.fork_p > 0.0 and args.fork_start <= frac < args.fork_end) else 0.0
             eff_reeval = args.reeval_frac if (args.reeval_frac > 0.0 and frac >= args.reeval_start) else 0.0
             if (eff_fork, eff_reeval) != getattr(args, "_last_re", (0.0, 0.0)):
@@ -1858,7 +1904,7 @@ def main():
                     x0_skips=args.x0_skips, val_res=args.val_res, relu2_ffn=args.relu2_ffn, pol_softcap=args.pol_softcap,
                     unrect_conv=args.unrect_conv, use_opt_pol_aux=args.opt_pol_aux, use_pv2_aux=args.pv2_aux,
                     use_opp3_aux=args.opp3_aux, use_st4_val=args.st4_val_aux, use_st20_val=args.st20_val_aux,
-                    val_dropout=args.val_dropout,
+                    val_dropout=args.val_dropout, shared_smol_d=args.shared_smol_d, val_glob=args.val_glob,
                 ).cuda()
                 if is_nhwc:
                     new_model = new_model.to(memory_format=torch.channels_last)
@@ -2217,6 +2263,8 @@ def main():
                             "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips), "val_res": bool(args.val_res),
                             "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
                             "unrect_conv": bool(args.unrect_conv),
+                            "shared_smol_d": int(args.shared_smol_d),
+                            "val_glob": bool(args.val_glob),
                             "args": vars(args)},
                            run_dir / f"ckpt_{mins:02d}m.pt")
                 print(f"[CKPT] saved ckpt_{mins:02d}m.pt at t={now-t_start:.1f}s", flush=True)
@@ -2230,6 +2278,8 @@ def main():
                     "global_stem": bool(args.global_stem), "x0_skips": bool(args.x0_skips), "val_res": bool(args.val_res),
                     "relu2_ffn": bool(args.relu2_ffn), "pol_softcap": float(args.pol_softcap),
                     "unrect_conv": bool(args.unrect_conv),
+                    "shared_smol_d": int(args.shared_smol_d),
+                    "val_glob": bool(args.val_glob),
                     "args": vars(args)},
                    run_dir / "final.pt")
         if args.in_c == 34 and not args.tac_aux:
