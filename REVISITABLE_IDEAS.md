@@ -91,9 +91,9 @@ This document separates **confidently dead ideas** from **low-sample or confound
 1. **Immediate Highest-EV Test (`run_4h_6` — Clean Un-Softened Q + Multi-Horizon Ladder + `N=256`):**
    - Both `run_4h_4` and `run_4h_5` paired `--val-dropout 0.15 --rel-bias-wd 0.004`, which boosted `SF14` middlegame/endgame massively (`end Q_MSE_sf -42.5%`) while slightly softening `open Q_MSE` (`0.4048` in `r4h1` → `0.4156` in `r4h5`) and losing `4+0.04` H2H to `run_4h_1` (`val_dropout=0.0, rbwd=0.0`).
    - Run `run_4h_6` = **`run_4h_1` clean Q (`val_dropout=0.0, rbwd=0.0`, `135k` steps) + `--st4-val-aux --opp3-aux` + `v18_4h_n256`** (plus backport `--st4-val-aux --opp3-aux` to 1h `Attempt 36` & 2h `run_2h_16`!).
-2. **True TensorRT / FP8 Accelerated UCI & Self-Play (`400k+` NPS on `4a192` / `4a224` / `4a256`):**
-   - Both `sB1_smol32` and `sB4_w224_grow` were defeated solely by their `-18%` BF16 UCI NPS penalty (`186–188k` vs `230k`), and `uci_engine.py` is already at ~99% of the PyTorch BF16 `B=128` ceiling (`0.389ms`).
-   - Native C++ TensorRT (`libnvinfer 10.16.1 sm_120`, already installed) or fused Blackwell FP8 inference could unlock `4a224`/`smol32` at zero NPS loss.
+2. **Fused Triton W8A8 INT8 Encoder Inference (Lc0 PR `#2553` Style — Unlocking `4a256_v256` on 4h+):**
+   - Benchmarked directly on RTX 5090 (`sm_120`) on `run_4h_5/final.pt` (`512` SF14 pos): W8A8 per-token/per-channel INT8 achieves **`mean|ΔQ| = 0.00365`, `KL = 0.0021` (`3.3×–3.6×` more accurate than FP8 E4M3** due to 7 vs 3 mantissa bits; `Top1 = 98.44%` with SmoothQuant `α=0.5` keeping `w3` BF16).
+   - Fused Triton W8A8→BF16 GEMMs hit **`2.39×`** on `4a256` (`16.8 us` vs `40.2 us`), already lifting end-to-end **`4a256_v256` (`4.0M`)** `+17%` at `B=128` (`280k→327k/s`) and `+21%` at `B=640` (`307k→373k/s`) even with unfused quantize. Next 4h sprint: add multi-row fused `RMSNorm→INT8` + `SwiGLU→INT8` Triton kernels (`~360k/s` UCI / `~400k/s` SP on `4a256_v256`!), verify `0.0` Elo loss at fixed nodes on `run_4h_5`, and scale 4h to `4a256_v256`!
 3. **Zero-Overhead Dynamic Attention (`<3%` NPS) or Multi-Thread Interior Tree Gathering:**
    - Revisit low-lock interior tree-branch splitting in `cpp/uci_mcts.cpp` (only if GPU latency is first cut below `0.25ms/batch` via TRT/FP8, since `4a192` is currently GPU-bound at `0.389ms`).
 4. **Cooldown-Only Draw Adjudication (`--sp-draw-adj-d 0.90 --sp-draw-adj-frac 0.72`):**

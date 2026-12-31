@@ -720,6 +720,36 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
 
+    if args.schedule == "v17_15m":
+        # High-volume 15-minute (900s) schedule: fast bootstrap + N=16->24->32->48->64 keeping strong cd step count
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.08:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.22:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.52:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.78:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 5, args.td_lambda)
+
+    if args.schedule == "v17_30m":
+        # High-volume 30-minute (1800s) schedule: v17_1h anchor with N=16->24->32->48->64->80 cooldown polish
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.06:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.18:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.45:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.70:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.86:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 80, 80, args.p_full, 5, args.td_lambda)
+
     if args.schedule == "v17_1h":
         # High-volume 1h schedule preserving v7's p_mid=0.06 anchor with deeper late N=96 polish for T3-Safe 440k/s
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -1364,7 +1394,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_1h", "v18_1h", "v17_2h", "v18_2h", "v18_4h", "v18_4h_n192", "v18_4h_n256", "v19_4h", "v19_4h_n192", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_15m", "v17_30m", "v17_1h", "v18_1h", "v17_2h", "v18_2h", "v18_4h", "v18_4h_n192", "v18_4h_n256", "v19_4h", "v19_4h_n192", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")

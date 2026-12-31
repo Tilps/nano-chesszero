@@ -484,6 +484,42 @@ def test_lc0_export_adapter():
     print("[PASS] Lc0 ONNX export adapter (FP16/FP32, vst=0.70, amax-RMSNorm overflow-proof, zero core mutation) verified.")
 
 
+def test_short_rung_features():
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    for arch in ("hybrid_1c128_3a160_v256", "hybrid_1c128_4a128_v256", "hybrid_1c128_3a128_v192"):
+        m = build_model(
+            arch, in_c=34, use_tac_aux=True, use_opp_aux=True, use_st_val=True,
+            use_fut2_aux=True, use_tac2_aux=True, use_pv2_aux=True,
+            use_st4_val=True, use_opp3_aux=True,
+        ).to(device).eval()
+        inf = copy.deepcopy(m).eval()
+        syncer = FusedInferSyncer(inf, m, is_nhwc=(device == "cuda"))
+        assert len(syncer.fused_pairs) == 3, f"{arch}: expected 3 fused Conv+BN pairs"
+        x = torch.randn(2, 34, 8, 8, device=device)
+        if device == "cuda":
+            m = m.to(memory_format=torch.channels_last)
+            inf = inf.to(memory_format=torch.channels_last)
+            x = x.to(memory_format=torch.channels_last)
+        with torch.no_grad():
+            p0, w0, _ = m.forward_infer(x)
+            p1, w1, _ = inf.forward_infer(x)
+        assert (p0 - p1).abs().max().item() < 2e-3 and (w0 - w1).abs().max().item() < 2e-3
+
+    d15 = SimpleNamespace(
+        no_curriculum=False, schedule="v17_15m", sp_resign_thresh=0.90,
+        sp_resign_frac=0.10, p_full=1.0, td_lambda=0.97,
+        dynamic_sims=False, n_fast=24, n_full=24,
+    )
+    assert [get_curriculum_stage(f, d15)[7] for f in (0.04, 0.15, 0.35, 0.65, 0.90)] == [16, 24, 32, 48, 64]
+    d30 = SimpleNamespace(
+        no_curriculum=False, schedule="v17_30m", sp_resign_thresh=0.90,
+        sp_resign_frac=0.12, p_full=1.0, td_lambda=0.97,
+        dynamic_sims=False, n_fast=24, n_full=24,
+    )
+    assert [get_curriculum_stage(f, d30)[7] for f in (0.03, 0.12, 0.30, 0.60, 0.80, 0.95)] == [16, 24, 32, 48, 64, 80]
+    print("[PASS] 15m/30m short-rung architectures (3a160_v256, 4a128_v256, 3a128_v192) & schedules (v17_15m, v17_30m) verified.")
+
+
 if __name__ == "__main__":
     test_cpp_libraries()
     test_model_and_fused_syncer()
@@ -491,5 +527,6 @@ if __name__ == "__main__":
     test_phase_i0b_features()
     test_phase_j0_features()
     test_4h_rung_features()
+    test_short_rung_features()
     test_lc0_export_adapter()
     print("\nALL NANO-CHESSZERO TESTS PASSED!")
