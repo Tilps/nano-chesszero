@@ -486,7 +486,7 @@ def test_lc0_export_adapter():
 
 def test_short_rung_features():
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    for arch in ("hybrid_1c128_3a160_v256", "hybrid_1c128_4a128_v256", "hybrid_1c128_3a128_v192"):
+    for arch in ("hybrid_1c128_2a160_v256", "hybrid_1c128_3a160_v256", "hybrid_1c128_4a128_v256", "hybrid_1c128_3a128_v192"):
         m = build_model(
             arch, in_c=34, use_tac_aux=True, use_opp_aux=True, use_st_val=True,
             use_fut2_aux=True, use_tac2_aux=True, use_pv2_aux=True,
@@ -505,19 +505,38 @@ def test_short_rung_features():
             p1, w1, _ = inf.forward_infer(x)
         assert (p0 - p1).abs().max().item() < 2e-3 and (w0 - w1).abs().max().item() < 2e-3
 
+    # Verify Net2DeeperNet 2a160_v256 -> 3a160_v256 exact function preservation
+    src2 = build_model("hybrid_1c128_2a160_v256", in_c=34, use_st_val=True, use_pv2_aux=True, use_st4_val=True, use_opp3_aux=True).to(device).eval()
+    dst3 = build_model("hybrid_1c128_3a160_v256", in_c=34, use_st_val=True, use_pv2_aux=True, use_st4_val=True, use_opp3_aux=True).to(device).eval()
+    for p in src2.parameters():
+        if p.ndim >= 2:
+            torch.nn.init.normal_(p, 0.0, 0.04)
+    widen_hybrid_model(src2, dst3, init_std=0.02)
+    x2 = torch.randn(2, 34, 8, 8, device=device)
+    with torch.no_grad():
+        pa, wa, _ = src2.forward_infer(x2)
+        pb, wb, _ = dst3.forward_infer(x2)
+    assert (pa - pb).abs().max().item() < 1e-4 and (wa - wb).abs().max().item() < 1e-4
+
     d15 = SimpleNamespace(
         no_curriculum=False, schedule="v17_15m", sp_resign_thresh=0.90,
         sp_resign_frac=0.10, p_full=1.0, td_lambda=0.97,
         dynamic_sims=False, n_fast=24, n_full=24,
     )
     assert [get_curriculum_stage(f, d15)[7] for f in (0.04, 0.15, 0.35, 0.65, 0.90)] == [16, 24, 32, 48, 64]
+    d18_15 = SimpleNamespace(**{**d15.__dict__, "schedule": "v18_15m", "sp_resign_frac": 0.06})
+    assert [get_curriculum_stage(f, d18_15)[7] for f in (0.02, 0.08, 0.30, 0.60, 0.90)] == [16, 24, 32, 48, 64]
     d30 = SimpleNamespace(
         no_curriculum=False, schedule="v17_30m", sp_resign_thresh=0.90,
         sp_resign_frac=0.12, p_full=1.0, td_lambda=0.97,
         dynamic_sims=False, n_fast=24, n_full=24,
     )
     assert [get_curriculum_stage(f, d30)[7] for f in (0.03, 0.12, 0.30, 0.60, 0.80, 0.95)] == [16, 24, 32, 48, 64, 80]
-    print("[PASS] 15m/30m short-rung architectures (3a160_v256, 4a128_v256, 3a128_v192) & schedules (v17_15m, v17_30m) verified.")
+    d1h_fb = SimpleNamespace(**{**d15.__dict__, "schedule": "v17_1h_fb", "sp_resign_frac": 0.05})
+    assert [get_curriculum_stage(f, d1h_fb)[7] for f in (0.01, 0.03, 0.20, 0.50, 0.75, 0.90)] == [16, 24, 32, 48, 64, 96]
+    d4h_fb = SimpleNamespace(**{**d15.__dict__, "schedule": "v18_4h_n256_fb", "sp_resign_frac": 0.015})
+    assert [get_curriculum_stage(f, d4h_fb)[7] for f in (0.002, 0.01, 0.08, 0.25, 0.45, 0.65, 0.80, 0.95)] == [16, 24, 32, 48, 64, 96, 192, 256]
+    print("[PASS] 15m/30m/fast-boot architectures (2a160->3a160 Net2Deeper, 4a128, 3a128) & schedules (v17/v18_15m, v17_30m, v17_1h_fb, v18_4h_n256_fb) verified.")
 
 
 if __name__ == "__main__":

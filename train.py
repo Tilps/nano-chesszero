@@ -720,6 +720,56 @@ def get_curriculum_stage(frac: float, args) -> tuple:
         else:
             return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.34, 128, 128, args.p_full, 5, args.td_lambda)
 
+    if args.schedule == "v18_15m":
+        # Fast-bootstrap 15-minute (900s) schedule: cuts N=16..24 cold-start from 198s -> 117s, reclaiming +81s for N=32..64
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.04:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.13:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.46:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.76:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 5, args.td_lambda)
+
+    if args.schedule == "v17_1h_fb":
+        # Exact v17_1h with wall-clock-capped bootstrap (N=16..24 = 198s vs 540s, reclaiming +5.7m for N=32..96)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.015:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.055:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.38:
+            return (0.05, 0.07, 0.63, 0.25, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.62:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.83:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        else:
+            return (0.04, 0.06, 0.68, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+
+    if args.schedule == "v18_4h_n256_fb":
+        # Exact v18_4h_n256 with wall-clock-capped bootstrap (N=16..24 = 216s vs 864s, reclaiming +10.8m for N=32..256)
+        rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
+        if frac < 0.005:
+            return (0.45, 0.25, 0.15, 0.15, 120, 2.0, 0.45, 16, 16, args.p_full, 12, 1.0)
+        elif frac < 0.015:
+            return (0.15, 0.18, 0.42, 0.25, 180, rt, 0.42, 24, 24, args.p_full, 10, 1.0)
+        elif frac < 0.14:
+            return (0.04, 0.00, 0.74, 0.22, 230, rt, 0.38, 32, 32, args.p_full, 8, args.td_lambda)
+        elif frac < 0.34:
+            return (0.04, 0.00, 0.74, 0.22, 260, rt, 0.36, 48, 48, args.p_full, 6, args.td_lambda)
+        elif frac < 0.54:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 64, 64, args.p_full, 6, args.td_lambda)
+        elif frac < 0.72:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.35, 96, 96, args.p_full, 5, args.td_lambda)
+        elif frac < 0.88:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 192, 192, args.p_full, 5, args.td_lambda)
+        else:
+            return (0.03, 0.00, 0.75, 0.22, 260, rt, 0.34, 256, 256, args.p_full, 4, args.td_lambda)
+
     if args.schedule == "v17_15m":
         # High-volume 15-minute (900s) schedule: fast bootstrap + N=16->24->32->48->64 keeping strong cd step count
         rt = args.sp_resign_thresh if (args.sp_resign_frac > 0.0 and frac >= args.sp_resign_frac) else 2.0
@@ -1367,6 +1417,10 @@ def main():
     ap.add_argument("--td-lambda", type=float, default=0.90, help="TD(lambda) decay (1.0=pure MC)")
     ap.add_argument("--surprise-weight", type=float, default=0.0, help="KataGo policy surprise weight alpha")
     ap.add_argument("--batch-size", type=int, default=1024)
+    ap.add_argument("--bs-early", type=int, default=0, help="Optional smaller early bootstrap batch size for frac < --bs-early-frac (0=OFF)")
+    ap.add_argument("--bs-early-frac", type=float, default=0.0, help="Fraction of run to use --bs-early before switching to --batch-size")
+    ap.add_argument("--lr-early-mult", type=float, default=1.0, help="Optional early LR surge multiplier decaying smoothly to 1.0 over --lr-early-frac (1.0=OFF)")
+    ap.add_argument("--lr-early-frac", type=float, default=0.0, help="Fraction of run over which --lr-early-mult decays to 1.0")
     ap.add_argument("--sample-reuse", type=float, default=3.0)
     ap.add_argument("--sample-reuse-late", type=float, default=0.0, help="Optional late-run sample_reuse after --reuse-late-frac")
     ap.add_argument("--sample-reuse-cd", type=float, default=0.0, help="Optional cooldown sample_reuse after cd_start (0=keep late reuse)")
@@ -1394,7 +1448,7 @@ def main():
     ap.add_argument("--no-aux", action="store_true")
     ap.add_argument("--no-curriculum", action="store_true")
     ap.add_argument("--dynamic-sims", action="store_true")
-    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_15m", "v17_30m", "v17_1h", "v18_1h", "v17_2h", "v18_2h", "v18_4h", "v18_4h_n192", "v18_4h_n256", "v19_4h", "v19_4h_n192", "pcr1"])
+    ap.add_argument("--schedule", type=str, default="v4", choices=["v1", "v2", "v3", "v4", "v5", "v6", "v7", "v7_nomid", "v7_n96", "v7_fresh", "v8", "v9", "v10_pcr", "v11_deep", "v12_2h", "v13_2h", "v14_2h", "v15_pcr", "v16_1h", "v17_15m", "v18_15m", "v17_30m", "v17_1h", "v17_1h_fb", "v18_1h", "v17_2h", "v18_2h", "v18_4h", "v18_4h_n192", "v18_4h_n256", "v18_4h_n256_fb", "v19_4h", "v19_4h_n192", "pcr1"])
     ap.add_argument("--resume-ckpt", type=str, default="", help="Checkpoint path to fork a continuation run from (loads model+EMA weights)")
     ap.add_argument("--resume-start-frac", type=float, default=0.0, help="Starting schedule fraction when resuming from --resume-ckpt (maps [0,duration] -> [start_frac,1.0])")
     ap.add_argument("--fens", type=str, default="curations/positions_v2.fen")
@@ -2041,14 +2095,15 @@ def main():
                 cur_reuse = args.sample_reuse_late
             else:
                 cur_reuse = args.sample_reuse
-            if replay.size >= 4096 and pending_new_samples * cur_reuse >= args.batch_size:
+            cur_bs = args.bs_early if (args.bs_early > 0 and args.bs_early_frac > 0.0 and frac < args.bs_early_frac) else args.batch_size
+            if replay.size >= 4096 and pending_new_samples * cur_reuse >= cur_bs:
                 t1 = time.perf_counter()
                 if args.sp_interleave:
                     ev_tr_s = torch.cuda.Event(enable_timing=True)
                     ev_tr_e = torch.cuda.Event(enable_timing=True)
                     ev_tr_s.record()
-                n_steps = min(48, int((pending_new_samples * cur_reuse) // args.batch_size))
-                pending_new_samples -= (n_steps * args.batch_size) / cur_reuse
+                n_steps = min(64, int((pending_new_samples * cur_reuse) // cur_bs))
+                pending_new_samples -= (n_steps * cur_bs) / cur_reuse
 
                 model.train()
                 eff_st_val_w = compute_st_val_weight(frac, cd_start, args.st_val_weight, args.st_val_cd_min)
@@ -2057,6 +2112,9 @@ def main():
                     last_st_val_w = eff_st_val_w
                 for _ in range(n_steps):
                     base_lr_s = compute_cooldown_lr_scale(frac, cd_start, args.lr_sched)
+                    if args.lr_early_mult > 1.0 and args.lr_early_frac > 0.0 and frac < args.lr_early_frac:
+                        e_p = max(0.0, min(1.0, frac / args.lr_early_frac))
+                        base_lr_s *= 1.0 + (args.lr_early_mult - 1.0) * 0.5 * (1.0 + math.cos(math.pi * e_p))
                     lr_s = base_lr_s * ((grad_steps + 1) / 200.0) if grad_steps < 200 else base_lr_s
                     if grad_steps - grow_step_start < 250:
                         g_warm = 0.15 + 0.85 * ((grad_steps - grow_step_start + 1) / 250.0)
@@ -2069,7 +2127,7 @@ def main():
                     (b_raw, pol_idx, pol_prob, has_pol, wdl_t, soft_t, st_t,
                      mlh_t, fut_t, cq_idx, cq_val, cq_wt, has_opp, opp_t,
                      fut2_t, has_fut2_t, tac2_raw, has_pv2, pv2_t,
-                     has_opp3, opp3_t, st4_q_t, st20_q_t, val_w_t) = replay.sample_tensors(args.batch_size)
+                     has_opp3, opp3_t, st4_q_t, st20_q_t, val_w_t) = replay.sample_tensors(cur_bs)
                     x_in = unpacker(b_raw, dtype=torch.bfloat16)
                     if is_nhwc:
                         x_in = x_in.to(memory_format=torch.channels_last)
