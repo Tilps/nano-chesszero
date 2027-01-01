@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fp8_utils import convert_to_fp8_infer
+from int8_utils import convert_to_int8_infer
 from model import BitboardUnpacker, build_model
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -244,7 +245,8 @@ class NativeUciRunner:
                  sp_tol_ms: float = 45.0, sp_q_gap: float = 0.03, tm_mid_boost: float = 0.0,
                  dyn_coll_min: int = 0, dyn_coll_max: int = 384, max_ooo_mult: int = 0,
                  mlh_quad: float = 0.0, mlh_thresh: float = 0.50, mlh_max_eff: float = 0.025,
-                 mlh_slope: float = 0.15, cq_fpu_alpha: float = 0.0, cq_fpu_mode: int = 0):
+                 mlh_slope: float = 0.15, cq_fpu_alpha: float = 0.0, cq_fpu_mode: int = 0,
+                 int8: bool = False):
         self.ckpt_path = ckpt_path
         self.use_ema = use_ema
         self.mb = minibatch
@@ -270,6 +272,7 @@ class NativeUciRunner:
         self.cert_beta = cert_beta
         self.fp16 = fp16
         self.fp8 = fp8
+        self.int8 = bool(int8)
         self.spf = spf
         self.sp_min_frac = sp_min_frac
         self.tm_div = tm_div
@@ -386,6 +389,8 @@ class NativeUciRunner:
             core = core.to(memory_format=torch.channels_last)
         if self.fp8:
             convert_to_fp8_infer(core, out_dtype=infer_dtype)
+        elif self.int8:
+            convert_to_int8_infer(core, quantize_w3=True)
 
         self.need_err = (self.use_unc_weight or self.cert_beta > 0.0) and has_err and hasattr(core, "forward_infer_full")
         self.need_cq_fpu = (self.cq_fpu_alpha > 0.0) and hasattr(core, "cq_q") and hasattr(core, "forward_infer_cq")
@@ -395,7 +400,10 @@ class NativeUciRunner:
             infer_dtype=infer_dtype, need_err=self.need_err, cq_pol_beta=self.cq_pol_beta,
             need_cq_fpu=self.need_cq_fpu,
         ).cuda().eval()
-        self.infer = torch.compile(fused, mode="max-autotune-no-cudagraphs") if self.compile_graph else fused
+        if self.compile_graph:
+            self.infer = torch.compile(fused, mode=("default" if self.int8 else "max-autotune-no-cudagraphs"))
+        else:
+            self.infer = fused
         mb = self.mb
 
         self.stream = torch.cuda.Stream()
@@ -1042,6 +1050,7 @@ def main():
     ap.add_argument("--bf16", action="store_true")
     ap.add_argument("--fp16", action="store_true")
     ap.add_argument("--fp8", action="store_true")
+    ap.add_argument("--int8", action="store_true", help="Use fused Triton W8A8 INT8 attention encoder inference")
     ap.add_argument("--spf", type=float, default=1.50)
     ap.add_argument("--sp-min-frac", type=float, default=0.38)
     ap.add_argument("--sp-min-nodes", type=int, default=14000)
@@ -1095,7 +1104,7 @@ def main():
         ro_lcb_k=args.ro_lcb_k, max_coll=args.max_coll,
         use_cache=(not args.no_cache), use_dag=(not args.no_dag), async_pipe=(not args.no_async),
         use_unc_weight=(args.unc_weight and not args.no_unc_weight), depth_alpha=args.depth_alpha,
-        cert_beta=args.cert_beta, fp16=(args.fp16 and not args.bf16), fp8=args.fp8,
+        cert_beta=args.cert_beta, fp16=(args.fp16 and not args.bf16), fp8=args.fp8, int8=args.int8,
         spf=args.spf, sp_min_frac=args.sp_min_frac,
         tm_div=args.tm_div, tm_overhead=args.tm_overhead, sp_min_nodes=args.sp_min_nodes,
         dag_mode=args.dag_mode, telemetry=args.telemetry, tm_open_curve=(not args.no_tm_open_curve),

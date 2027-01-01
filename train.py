@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fp8_utils import convert_to_fp8_infer, sync_weights_fp8
+from int8_utils import W8A8Int8Linear, convert_to_int8_infer
 from model import BitboardUnpacker, build_model, export_to_lc0_pbgz
 from muon import MuonAdamW
 from net2wider import widen_hybrid_model
@@ -510,6 +511,20 @@ class FusedInferSyncer:
                             setattr(bd, cname, _make_fused_conv(cd, cs, bns))
                             setattr(bd, bname, nn.Identity())
 
+        self.int8_pairs: list[tuple[W8A8Int8Linear, nn.Linear]] = []
+        dst_mods = dict(dst_infer.named_modules())
+        src_mods = dict(src_train.named_modules())
+        for mname, md in dst_mods.items():
+            if isinstance(md, W8A8Int8Linear) and mname in src_mods and isinstance(src_mods[mname], nn.Linear):
+                ms = src_mods[mname]
+                self.int8_pairs.append((md, ms))
+                for p in md.parameters():
+                    fused_dst_param_ids.add(id(p))
+                for b in md.buffers():
+                    fused_dst_buf_ids.add(id(b))
+                for p in ms.parameters():
+                    fused_src_param_ids.add(id(p))
+
         dst_params = {n: p for n, p in dst_infer.named_parameters() if id(p) not in fused_dst_param_ids}
         src_params = {n: p for n, p in src_train.named_parameters() if id(p) not in fused_src_param_ids}
         assert set(dst_params.keys()) == set(src_params.keys()), (
@@ -540,6 +555,8 @@ class FusedInferSyncer:
             pd.data.copy_(ps.data)
         for bd, bs in self.direct_bufs:
             bd.data.copy_(bs.data)
+        for dst_i8, src_lin in self.int8_pairs:
+            dst_i8.update_from(src_lin)
 
 
 class FastEmaUpdater:
@@ -1354,6 +1371,8 @@ def main():
     ap.add_argument("--play-noise", type=float, default=1.0, help="Gumbel play-noise weight after temp_plies (1.0=standard, 0.2=clean GM play)")
     ap.add_argument("--fp16-infer", action="store_true", help="Use FP16 for self-play inference shadow model")
     ap.add_argument("--fp8-infer", action="store_true", help="Use Blackwell FP8 (torch._scaled_mm) for self-play inference Linear layers")
+    ap.add_argument("--int8-infer", action="store_true", help="Use fused Triton W8A8 INT8 for attention Linear layers in self-play inference (CUDA-Graph safe)")
+    ap.add_argument("--int8-keep-w3", action="store_true", help="Keep FFN w3 in BF16 when --int8-infer is set")
     ap.add_argument("--max-autotune", action="store_true", help="Use Conv-BN fusion + max-autotune compilation for self-play inference")
     ap.add_argument("--inductor-tune", action="store_true", help="Enable Inductor aggressive_fusion + coordinate_descent_tuning for 4h+ runs (default OFF)")
     ap.add_argument("--no-sp-cudagraph", action="store_true", help="Disable raw dual-slot torch.cuda.CUDAGraph() in self-play inference (fallback to legacy torch.compile)")
@@ -1584,13 +1603,19 @@ def main():
         if args.fp8_infer:
             n_fp8 = convert_to_fp8_infer(im, out_dtype=infer_dtype)
             print(f"[FP8] Converted {n_fp8} trunk Linear layers to Blackwell FP8 (_scaled_mm)", flush=True)
-        elif args.max_autotune or (not args.no_sp_cudagraph):
-            fused_syncer = FusedInferSyncer(im, cur_model, is_nhwc)
-            print(f"[FUSE] Fused {len(fused_syncer.fused_pairs)} Conv+BN pairs for self-play infer", flush=True)
+        else:
+            if args.int8_infer:
+                n_i8 = convert_to_int8_infer(im, quantize_w3=(not args.int8_keep_w3))
+                print(f"[INT8] Converted {n_i8} attention Linear layers to Triton W8A8 INT8 (w3_q={not args.int8_keep_w3})", flush=True)
+            if args.max_autotune or (not args.no_sp_cudagraph) or args.int8_infer:
+                fused_syncer = FusedInferSyncer(im, cur_model, is_nhwc)
+                print(f"[FUSE] Fused {len(fused_syncer.fused_pairs)} Conv+BN pairs (+{len(fused_syncer.int8_pairs)} INT8) for self-play infer", flush=True)
         eu = FastEmaUpdater(cur_ema, cur_model)
         tc = torch.compile(cur_model.forward_train)
         fim = FusedInfer(unpacker, im, is_nhwc, infer_dtype).cuda().eval()
-        if not args.no_sp_cudagraph:
+        if args.int8_infer:
+            ic = torch.compile(fim, mode="default")
+        elif not args.no_sp_cudagraph:
             ic = torch.compile(fim, mode="max-autotune-no-cudagraphs")
         else:
             ic = torch.compile(fim, mode=("max-autotune" if args.max_autotune else "reduce-overhead"))

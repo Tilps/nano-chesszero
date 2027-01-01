@@ -539,6 +539,40 @@ def test_short_rung_features():
     print("[PASS] 15m/30m/fast-boot architectures (2a160->3a160 Net2Deeper, 4a128, 3a128) & schedules (v17/v18_15m, v17_30m, v17_1h_fb, v18_4h_n256_fb) verified.")
 
 
+def test_int8_infer():
+    if not torch.cuda.is_available():
+        return
+    from int8_utils import convert_to_int8_infer
+    torch.manual_seed(31)
+    src = build_model("hybrid_1c128_4a256_v256", in_c=34, use_st_val=True, use_pv2_aux=True).cuda().to(memory_format=torch.channels_last).eval()
+    for p in src.parameters():
+        if p.ndim >= 2:
+            torch.nn.init.normal_(p, 0.0, 0.03)
+    dst = copy.deepcopy(src).to(torch.bfloat16).to(memory_format=torch.channels_last).eval()
+    n_i8 = convert_to_int8_infer(dst, quantize_w3=True)
+    assert n_i8 == 16
+    syncer = FusedInferSyncer(dst, src, is_nhwc=True)
+    assert len(syncer.fused_pairs) == 3 and len(syncer.int8_pairs) == 16
+
+    x = torch.randn(4, 34, 8, 8, device="cuda", dtype=torch.bfloat16).to(memory_format=torch.channels_last)
+    with torch.no_grad():
+        p_ref, w_ref, _ = src.to(torch.bfloat16).forward_infer(x)
+        p_q, w_q, _ = dst.forward_infer(x)
+    assert torch.isfinite(p_q).all() and torch.isfinite(w_q).all()
+    q_ref = torch.softmax(w_ref.float(), -1)[:, 0] - torch.softmax(w_ref.float(), -1)[:, 2]
+    q_q = torch.softmax(w_q.float(), -1)[:, 0] - torch.softmax(w_q.float(), -1)[:, 2]
+    dq = (q_ref - q_q).abs().mean().item()
+    assert dq < 0.05, f"W8A8 INT8 dQ too large: {dq}"
+    # Verify CUDA-Graph safe in-place weight sync updates outputs
+    with torch.no_grad():
+        src.attns[0].qkv.weight.mul_(1.2)
+    syncer.sync()
+    with torch.no_grad():
+        p_q2, _, _ = dst.forward_infer(x)
+    assert (p_q2 - p_q).abs().max().item() > 1e-3
+    print(f"[PASS] Triton W8A8 INT8 inference & FusedInferSyncer CUDA-Graph sync verified (n_i8={n_i8}, mean|dQ|={dq:.4f}).")
+
+
 if __name__ == "__main__":
     test_cpp_libraries()
     test_model_and_fused_syncer()
@@ -547,5 +581,6 @@ if __name__ == "__main__":
     test_phase_j0_features()
     test_4h_rung_features()
     test_short_rung_features()
+    test_int8_infer()
     test_lc0_export_adapter()
     print("\nALL NANO-CHESSZERO TESTS PASSED!")
